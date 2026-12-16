@@ -18,7 +18,7 @@ app.mount("/static", StaticFiles(directory=APP_DIR / "static"), name="static")
 
 class Credentials(BaseModel):
     token: str = Field(min_length=10, max_length=4096)
-    app_id: str = Field(min_length=1, max_length=32)
+    app_id: str = Field(min_length=1, max_length=128)
 
 
 class OTPRequest(Credentials):
@@ -65,8 +65,9 @@ async def health():
 async def get_demo_accounts(credentials: Credentials):
     """List only demo options accounts. Tokens are used in-memory for this request only."""
     app_id = credentials.app_id.strip()
-    if not re.fullmatch(r"[0-9]{1,32}", app_id):
-        raise HTTPException(status_code=400, detail="O App ID deve conter apenas números.")
+    
+    if not re.fullmatch(r"\S{1,128}", app_id):
+      raise HTTPException(status_code=400, detail="Formato de App ID inválido.")
 
     try:
         async with httpx.AsyncClient(timeout=18.0, follow_redirects=False) as client:
