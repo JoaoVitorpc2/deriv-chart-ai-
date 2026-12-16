@@ -74,6 +74,11 @@
     details summary::-webkit-details-marker{display:none}
     .detailsbody{margin-top:14px}
     .footer{text-align:center;color:#7586a1;font-size:10px;margin:17px 4px 0}
+    .forecast-list{display:grid;gap:7px;max-height:330px;overflow:auto}
+    .forecast-row{display:grid;grid-template-columns:1.1fr .8fr .75fr;gap:8px;align-items:center;padding:9px 8px;border-bottom:1px solid #233149;font-size:11px}
+    .forecast-row:last-child{border-bottom:0}
+    .forecast-row small{display:block;color:var(--muted);font-size:10px;margin-top:3px}
+    .forecast-row .forecast-result{text-align:right;font-weight:800}
     .hidden{display:none!important}
     @media(max-width:820px){.grid{grid-template-columns:1fr}.wrap{padding:14px 11px 30px}.kpis{grid-template-columns:repeat(2,1fr)}.signal{min-height:190px}}
     @media(max-width:390px){.formgrid{grid-template-columns:1fr}.status{font-size:10px;padding:7px 8px}.brand h1{font-size:17px}.card{padding:13px}.kpi .v{font-size:19px}}
@@ -124,6 +129,7 @@
           <div class="metric"><b id="oddSamples">0</b><small>Ímpar observados</small></div>
         </div>
         <div class="notice">Seis redes neurais independentes analisam as janelas de 10, 25, 50, 75, 100 e 1000 ticks. Cada rede só aprende depois de receber o resultado real seguinte. Os 1000 ticks históricos servem como contexto inicial e não são contados como previsões avaliadas. O modelo mede desempenho; não cria previsibilidade onde o mercado não oferece vantagem estatística.</div>
+        <div class="switchrow"><input type="checkbox" id="brierRequirement" checked><div><strong>Exigir Brier abaixo de 0,25000 para operar</strong><span>Desmarque para dispensar somente o filtro Brier. Os demais filtros estatísticos, a confiança mínima e o validador matemático continuam ativos.</span></div></div>
       </section>
 
       <section class="card">
@@ -138,6 +144,13 @@
         </div>
         <div id="neuralGuardian" class="notice warning">Neural Math Guardian: aguardando dados do servidor.</div>
         <p class="hint">As seis redes são combinadas pelo desempenho fora da amostra. As janelas são sobrepostas, portanto não são tratadas como seis votos independentes.</p>
+      </section>
+
+      <section class="card">
+        <div class="topline"><h2>Previsões salvas automaticamente</h2><span class="tag" id="forecastSavedCount">0 salvas</span></div>
+        <div class="forecast-list" id="savedForecastList"><div class="muted">Carregando previsões salvas...</div></div>
+        <div class="notice warning" id="forecastStorageStatus">Verificando armazenamento de previsões...</div>
+        <p class="hint">O servidor registra cada previsão e seu resultado posterior. O painel recupera automaticamente o histórico ao abrir, usando o mesmo navegador/identificador de sessão.</p>
       </section>
 
       <section class="card">
@@ -228,13 +241,20 @@
     martingaleStorageKey:null, pendingBuyMeta:null, activeContractMeta:null,
     contractSubscriptionId:null, settledContractIds:new Set(),
     neuralClientId:null, neuralSeq:0, neuralQueue:Promise.resolve(), neuralResult:null,
-    neuralGeneration:0, neuralBlocked:false
+    neuralGeneration:0, neuralBlocked:false, savedForecasts:[], forecastTotal:0,
+    persistenceStatus:null, requireBrierImprovement:true, localBrierPolicyAvailable:false
   };
   const STORE_KEY='derivEvenOddAI_v1';
   let store={learners:{}};
   try { store=Object.assign(store,JSON.parse(localStorage.getItem(STORE_KEY)||'{}')); } catch(_) {}
   if(!store.learners) store.learners={};
   const NEURAL_CLIENT_KEY='derivEvenOddNeuralClient_v2';
+  const BRIER_POLICY_KEY='derivEvenOddBrierPolicy_v1';
+  try{
+    const savedPolicy=localStorage.getItem(BRIER_POLICY_KEY+':'+state.symbol);
+    if(savedPolicy!==null){state.requireBrierImprovement=savedPolicy!=='false';state.localBrierPolicyAvailable=true;}
+    $('brierRequirement').checked=state.requireBrierImprovement;
+  }catch(_){}
   try{
     let savedClient=localStorage.getItem(NEURAL_CLIENT_KEY);
     if(!savedClient){
@@ -505,16 +525,202 @@
     }
   }
 
+  function localForecastBackupKey(){
+    return `derivEvenOddForecastBackup_v1:${state.neuralClientId}:${state.symbol}`;
+  }
+  function saveLocalForecastBackup(){
+    try{
+      const payload={saved_at:Date.now(),total:state.forecastTotal,items:state.savedForecasts.slice(0,500)};
+      localStorage.setItem(localForecastBackupKey(),JSON.stringify(payload));
+    }catch(_){/* A cópia local é complementar; o servidor continua sendo o arquivo principal. */}
+  }
+  function loadLocalForecastBackup(){
+    try{
+      const payload=JSON.parse(localStorage.getItem(localForecastBackupKey())||'null');
+      if(!payload||!Array.isArray(payload.items))return {items:[],total:0};
+      return {items:payload.items.slice(0,500),total:Math.max(0,Number(payload.total)||payload.items.length)};
+    }catch(_){return {items:[],total:0};}
+  }
+  function mergeForecastBackups(serverItems,serverTotal){
+    const local=loadLocalForecastBackup();
+    const merged=new Map();
+    for(const item of [...(Array.isArray(serverItems)?serverItems:[]),...local.items]){
+      if(!item||!item.forecast_id)continue;
+      const existing=merged.get(item.forecast_id);
+      if(!existing||item.status==='EVALUATED'||item.status==='INTERRUPTED')merged.set(item.forecast_id,{...(existing||{}),...item});
+    }
+    const items=Array.from(merged.values()).sort((a,b)=>Number(b.created_at||0)-Number(a.created_at||0)).slice(0,500);
+    return {items,total:Math.max(Number(serverTotal)||0,local.total,items.length)};
+  }
+
+  function renderSavedForecasts(items,total,persistence){
+    state.savedForecasts=Array.isArray(items)?items.slice(0,500):state.savedForecasts;
+    if(Number.isFinite(Number(total)))state.forecastTotal=Number(total);
+    saveLocalForecastBackup();
+    if(persistence)state.persistenceStatus=persistence;
+    const list=$('savedForecastList');
+    const rows=state.savedForecasts.slice(0,30);
+    $('forecastSavedCount').textContent=`${state.forecastTotal} salvas`;
+    if(!rows.length){
+      list.innerHTML='<div class="muted">Nenhuma previsão registrada ainda. As próximas serão salvas automaticamente.</div>';
+    }else{
+      list.innerHTML=rows.map(item=>{
+        const side=item.prediction==='EVEN'?'PAR':'ÍMPAR';
+        const probability=(Math.max(Number(item.p_even)||0,Number(item.p_odd)||0)*100).toFixed(1).replace('.',',')+'%';
+        const when=Number.isFinite(Number(item.created_at))?new Date(Number(item.created_at)*1000).toLocaleString('pt-BR'):'—';
+        let result='PENDENTE',klass='muted';
+        if(item.status==='EVALUATED'){
+          result=item.hit?'ACERTO':'ERRO';klass=item.hit?'win':'loss';
+        }else if(item.status==='INTERRUPTED'){
+          result='INTERROMPIDA';klass='muted';
+        }
+        const actual=item.actual_parity?`Resultado: ${item.actual_parity}`:'Aguardando próximo tick';
+        const brier=item.brier!==null&&item.brier!==undefined&&Number.isFinite(Number(item.brier))?`Brier ${Number(item.brier).toFixed(5).replace('.',',')}`:'Sem Brier ainda';
+        return `<div class="forecast-row"><div><b>${side}</b><small>${when} · tick ${Number(item.seq)||'—'}</small></div><div><b>${probability}</b><small>${actual} · ${brier}</small></div><div class="forecast-result ${klass}">${result}</div></div>`;
+      }).join('');
+    }
+    const status=$('forecastStorageStatus');
+    const st=state.persistenceStatus||{};
+    if(st.prediction_history_saved&&st.model_state_saved){
+      if(st.durable_across_redeploys){
+        status.textContent='Salvamento automático confirmado: previsões, resultados, pesos e métricas estão em armazenamento persistente.';
+        status.className='notice';
+      }else{
+        status.textContent='Salvamento automático ativo no servidor, mas ainda temporário. Para preservar após reinicializações e deploys, configure um Render Disk em /var/data.';
+        status.className='notice warning';
+      }
+    }else{
+      status.textContent='Atenção: o servidor ainda não confirmou o salvamento de previsões ou do estado neural. Confira o armazenamento no Render.';
+      status.className='notice warning';
+    }
+  }
+
+  function applyNeuralSnapshot(snapshot){
+    if(!snapshot||typeof snapshot!=='object')return;
+    state.neuralSeq=0; // O próximo seed do fluxo inicia a sequência WebSocket novamente.
+    const serverPolicyInitialized=snapshot.brier_policy_initialized===true;
+    if(serverPolicyInitialized){
+      state.requireBrierImprovement=snapshot.require_brier_improvement!==false;
+    }else if(!state.localBrierPolicyAvailable){
+      state.requireBrierImprovement=snapshot.require_brier_improvement!==false;
+    }
+    $('brierRequirement').checked=state.requireBrierImprovement;
+    try{localStorage.setItem(BRIER_POLICY_KEY+':'+state.symbol,String(state.requireBrierImprovement));}catch(_){}
+    if(!serverPolicyInitialized&&state.localBrierPolicyAvailable){
+      persistBrierPolicy();
+    }
+    const mergedForecasts=mergeForecastBackups(snapshot.forecast_history,snapshot.forecast_total);
+    state.savedForecasts=mergedForecasts.items;
+    state.forecastTotal=mergedForecasts.total;
+    state.persistenceStatus=snapshot.persistence||null;
+    state.neuralResult=snapshot.last_prediction||snapshot;
+    const last=snapshot.last_prediction;
+    if(last&&last.ensemble&&Number.isFinite(Number(last.ensemble.p_even))){
+      state.lastPrediction={pEven:Number(last.ensemble.p_even),samples:Number(last.forecast_count||0),eligible:Boolean(last.eligible_for_demo_trade)};
+    }else state.lastPrediction=null;
+    renderNeuralStats(state.neuralResult);
+    renderNeuralModules(last||snapshot);
+    renderSavedForecasts(state.savedForecasts,state.forecastTotal,state.persistenceStatus);
+    if(state.lastPrediction)updatePredictionUI(state.lastPrediction);
+    else{
+      $('signalLabel').textContent='Histórico neural restaurado';
+      $('signalMain').textContent='AGUARDANDO';$('signalMain').className='signal-main wait';
+      $('confidence').textContent='—';$('signalNote').textContent='As previsões anteriores foram recuperadas. Aguardando novos ticks ao conectar à Deriv.';
+    }
+  }
+
+  async function restoreSavedNeuralData(){
+    try{
+      const snapshot=await apiPost('/api/neural/state',{client_id:state.neuralClientId,symbol:state.symbol});
+      applyNeuralSnapshot(snapshot);
+      if(Number(snapshot.forecast_total||0)>0){
+        addLog(`${snapshot.forecast_total} previsões recuperadas automaticamente do servidor.`);
+      }
+    }catch(e){
+      const local=loadLocalForecastBackup();
+      state.savedForecasts=local.items;state.forecastTotal=local.total;
+      renderSavedForecasts(state.savedForecasts,state.forecastTotal,{prediction_history_saved:false,model_state_saved:false,durable_across_redeploys:false});
+      addLog('Não foi possível carregar o histórico do servidor; exibindo cópia local: '+e.message,'warn');
+    }
+  }
+
+  function updateSavedForecastsFromTick(result){
+    if(result.resolved_forecast){
+      const resolved=result.resolved_forecast;
+      const index=state.savedForecasts.findIndex(x=>x.forecast_id===resolved.forecast_id);
+      if(index>=0)state.savedForecasts[index]={...state.savedForecasts[index],...resolved};
+      else state.savedForecasts.unshift(resolved);
+    }
+    if(result.new_forecast&&!state.savedForecasts.some(x=>x.forecast_id===result.new_forecast.forecast_id)){
+      state.savedForecasts.unshift(result.new_forecast);
+      state.forecastTotal+=1;
+    }
+    state.savedForecasts=state.savedForecasts.slice(0,500);
+    renderSavedForecasts(state.savedForecasts,state.forecastTotal,result.persistence||state.persistenceStatus);
+  }
+
+  function persistBrierPolicy(){
+    const enabled=$('brierRequirement').checked;
+    state.requireBrierImprovement=enabled;
+    try{localStorage.setItem(BRIER_POLICY_KEY+':'+state.symbol,String(enabled));}catch(_){}
+    state.neuralQueue=state.neuralQueue.then(async()=>{
+      const response=await apiPost('/api/neural/settings',{
+        client_id:state.neuralClientId,
+        symbol:state.symbol,
+        require_brier_improvement:enabled
+      });
+      state.persistenceStatus=response.persistence||state.persistenceStatus;
+      renderSavedForecasts(state.savedForecasts,state.forecastTotal,state.persistenceStatus);
+      addLog(enabled
+        ?'Filtro Brier ativado: exige erro abaixo de 0,25000.'
+        :'Filtro Brier desativado: os demais filtros estatísticos e matemáticos continuam ativos.');
+      if(state.neuralResult)updatePredictionUI(state.lastPrediction);
+    }).catch(error=>{
+      state.requireBrierImprovement=!enabled;
+      $('brierRequirement').checked=!enabled;
+      try{localStorage.setItem(BRIER_POLICY_KEY+':'+state.symbol,String(!enabled));}catch(_){}
+      addLog('Não foi possível salvar a preferência Brier no servidor: '+error.message,'warn');
+    });
+  }
+
   function seedNeuralHistory(digits){
     const symbol=state.symbol, generation=state.neuralGeneration, snapshot=digits.slice(-1000);
-    state.neuralSeq=0;state.neuralResult=null;state.neuralBlocked=true;
+    state.neuralSeq=0;state.neuralBlocked=true;
     state.neuralQueue=state.neuralQueue.then(async()=>{
       if(generation!==state.neuralGeneration||symbol!==state.symbol)return;
       const result=await apiPost('/api/neural/seed',{client_id:state.neuralClientId,symbol,digits:snapshot});
       if(generation!==state.neuralGeneration||symbol!==state.symbol)return;
-      state.neuralSeq=0;state.neuralBlocked=false;
-      renderNeuralModules(null);
-      addLog(`Motor neural sincronizado com ${result.history_size} ticks de contexto.`);
+      state.neuralSeq=Number(result.last_seq||0);
+      state.neuralBlocked=false;
+      const mergedForecasts=mergeForecastBackups(result.forecast_history,result.forecast_total);
+      state.savedForecasts=mergedForecasts.items;
+      state.forecastTotal=mergedForecasts.total;
+      state.persistenceStatus=result.persistence||state.persistenceStatus;
+      const serverPolicyInitialized=result.brier_policy_initialized===true;
+      if(serverPolicyInitialized){
+        state.requireBrierImprovement=result.require_brier_improvement!==false;
+      }else{
+        try{
+          const localPolicy=localStorage.getItem(BRIER_POLICY_KEY+':'+symbol);
+          if(localPolicy!==null){state.localBrierPolicyAvailable=true;state.requireBrierImprovement=localPolicy!=='false';}
+        }catch(_){}
+      }
+      $('brierRequirement').checked=state.requireBrierImprovement;
+      try{localStorage.setItem(BRIER_POLICY_KEY+':'+symbol,String(state.requireBrierImprovement));}catch(_){}
+      if(!serverPolicyInitialized&&state.localBrierPolicyAvailable){
+        const policyResult=await apiPost('/api/neural/settings',{client_id:state.neuralClientId,symbol,require_brier_improvement:state.requireBrierImprovement});
+        state.persistenceStatus=policyResult.persistence||state.persistenceStatus;
+      }
+      state.neuralResult=result.last_prediction||result;
+      state.lastPrediction=null; // A previsão antiga não é reutilizada depois da sincronização do feed.
+      renderNeuralStats(state.neuralResult);renderNeuralModules(result.last_prediction||result);
+      renderSavedForecasts(state.savedForecasts,state.forecastTotal,state.persistenceStatus);
+      $('signalLabel').textContent='Histórico neural restaurado';
+      $('signalMain').textContent='AGUARDANDO';$('signalMain').className='signal-main wait';
+      $('confidence').textContent='—';$('signalNote').textContent='Contexto sincronizado. Aguardando o próximo tick para produzir uma nova previsão.';
+      addLog(result.resumed
+        ?`Estado neural restaurado: ${result.forecast_total||0} previsões preservadas; ${result.history_size} ticks de contexto sincronizados.`
+        :`Motor neural inicializado com ${result.history_size} ticks de contexto.`);
     }).catch(e=>{
       state.neuralBlocked=true;state.auto=false;$('autoTrade').checked=false;
       addLog('Falha ao sincronizar o motor neural: '+e.message,'warn');
@@ -535,6 +741,7 @@
       state.neuralSeq=seq;
       state.neuralResult=result;
       state.lastPrediction={pEven:Number(result.ensemble.p_even),samples:Number(result.forecast_count||0),eligible:Boolean(result.eligible_for_demo_trade)};
+      updateSavedForecastsFromTick(result);
       renderNeuralStats(result);renderNeuralModules(result);updatePredictionUI(state.lastPrediction);
       if(state.auto&&state.mode==='demo'&&!state.paused&&result.eligible_for_demo_trade){
         maybeRequestTrade(state.lastPrediction);
@@ -582,13 +789,13 @@
     const pip=data.pip_size??h.pip_size??state.pipSize;state.pipSize=Number(pip)||state.pipSize;
     const digits=prices.map(q=>lastDigitFromQuote(q,state.pipSize)).filter(d=>d!==null);
     state.history=digits.slice(-1000);state.tickCount=state.history.length;
-    state.lastPrediction=null;state.neuralResult=null;state.learner.even=state.history.filter(d=>d%2===0).length;state.learner.odd=state.history.filter(d=>d%2!==0).length;
+    state.lastPrediction=null;state.learner.even=state.history.filter(d=>d%2===0).length;state.learner.odd=state.history.filter(d=>d%2!==0).length;
     renderDigits();renderStats();renderNeuralModules(null);updatePredictionUI(null);
     if(state.history.length){seedNeuralHistory(state.history.slice());addLog(`${state.history.length} ticks históricos carregados para ${state.symbol}.`);}
     else addLog('A Deriv não retornou histórico para este ativo.','warn');
   }
   function requestFeed(){
-    state.neuralGeneration++;state.neuralBlocked=true;state.history=[];state.tickCount=0;state.subscriptionId=null;state.lastPrediction=null;state.neuralResult=null;state.neuralSeq=0;
+    state.neuralGeneration++;state.neuralBlocked=true;state.history=[];state.tickCount=0;state.subscriptionId=null;state.lastPrediction=null;state.neuralSeq=0;
     const sym=state.symbol;
     send({ticks_history:sym,count:1000,end:'latest',style:'ticks',req_id:nextId()});
     send({ticks:sym,subscribe:1,req_id:nextId()});
@@ -807,7 +1014,10 @@
   }
   function switchSymbol(){
     if(state.activeContract||state.pendingProposal){addLog('Não altere o ativo enquanto houver operação ou proposta pendente.','warn');$('symbol').value=state.symbol;return;}
-    state.neuralGeneration++;state.neuralBlocked=true;state.symbol=$('symbol').value;state.learner=getLearner(state.symbol);state.history=[];state.tickCount=0;state.lastPrediction=null;state.neuralResult=null;state.neuralSeq=0;
+    state.neuralGeneration++;state.neuralBlocked=true;state.symbol=$('symbol').value;state.learner=getLearner(state.symbol);state.history=[];state.tickCount=0;state.lastPrediction=null;state.neuralResult=null;state.neuralSeq=0;state.savedForecasts=[];state.forecastTotal=0;
+    state.localBrierPolicyAvailable=false;state.requireBrierImprovement=true;
+    try{const localPolicy=localStorage.getItem(BRIER_POLICY_KEY+':'+state.symbol);if(localPolicy!==null){state.localBrierPolicyAvailable=true;state.requireBrierImprovement=localPolicy!=='false';}}catch(_){}
+    $('brierRequirement').checked=state.requireBrierImprovement;
     if(state.demoAccountId)loadMartingaleState(state.demoAccountId,state.symbol);
     else{state.session={trades:0,wins:0,losses:0,pl:0,lossStreak:0,martingaleStep:0,lastStake:0};renderStats();}
     renderDigits();renderNeuralModules(null);updatePredictionUI(null);
@@ -833,11 +1043,16 @@
   $('stake').addEventListener('input',renderMartingaleStatus);
   $('maxLoss').addEventListener('input',()=>{renderMartingaleStatus();});
   $('minSamples').addEventListener('change',()=>{if(state.lastPrediction)updatePredictionUI(state.lastPrediction);});
+  $('brierRequirement').addEventListener('change',persistBrierPolicy);
   $('clearLog').addEventListener('click',()=>{state.log=[];$('eventLog').innerHTML='<div class="muted">Tela limpa.</div>';});
   window.addEventListener('beforeunload',()=>{saveStore();state.manualDisconnect=true;clearConnectionTimers();if(state.ws)state.ws.close();});
   document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='hidden'){saveStore();persistMartingaleState();}});
   if('serviceWorker' in navigator){window.addEventListener('load',()=>navigator.serviceWorker.register('/sw.js').catch(()=>{}));}
   renderStats();renderDigits();renderNeuralModules(null);updatePredictionUI(null);
+  const localForecastsAtStart=loadLocalForecastBackup();
+  state.savedForecasts=localForecastsAtStart.items;state.forecastTotal=localForecastsAtStart.total;
+  renderSavedForecasts(state.savedForecasts,state.forecastTotal,null);
+  restoreSavedNeuralData();
 })();
 </script>
 </body>
