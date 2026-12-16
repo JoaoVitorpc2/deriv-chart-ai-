@@ -152,12 +152,12 @@
         <div class="formgrid">
           <div class="field"><label for="symbol">Ativo sintético</label><select id="symbol"><option>R_10</option><option>R_25</option><option>R_50</option><option>R_75</option><option>R_100</option></select></div>
           <div class="field"><label for="minSamples">Mínimo de previsões para operar</label><select id="minSamples"><option value="150">150</option><option value="250" selected>250</option><option value="400">400</option><option value="600">600</option></select></div>
-          <div class="field"><label for="stake">Valor por operação</label><input id="stake" type="number" min="0.35" step="0.01" value="0.35" inputmode="decimal"></div>
-          <div class="field"><label for="maxTrades">Máximo de operações na sessão</label><input id="maxTrades" type="number" min="1" max="100" value="10" inputmode="numeric"></div>
+          <div class="field"><label for="stake">Stake base (operação inicial)</label><input id="stake" type="number" min="0.35" step="0.01" value="0.35" inputmode="decimal"></div>
+          <div class="field"><label for="martingaleMultiplier">Multiplicador após derrota</label><input id="martingaleMultiplier" type="text" value="2,20x" readonly aria-readonly="true"></div>
           <div class="field"><label for="maxLoss">Limite de perda da sessão</label><input id="maxLoss" type="number" min="0.35" step="0.01" value="1.05" inputmode="decimal"></div>
           <div class="field"><label for="minEdge">Margem acima do ponto de equilíbrio</label><select id="minEdge"><option value="0.01">1%</option><option value="0.02">2%</option><option value="0.025" selected>2,5%</option><option value="0.04">4%</option></select></div>
         </div>
-        <p class="hint">Sem martingale. Uma operação aberta por vez. A compra só é autorizada quando a probabilidade estimada supera o ponto de equilíbrio do pagamento da Deriv mais a margem configurada.</p>
+        <p class="hint">Quantidade de operações sem limite fixo. Martingale de 2,20x após cada derrota, com até dois aumentos; após uma vitória, volta à stake base. Uma operação aberta por vez. O limite de perda da sessão e a pausa após três derrotas consecutivas continuam ativos.</p>
       </section>
 
       <section class="card">
@@ -185,8 +185,11 @@
         <div class="metrics" style="margin-top:12px">
           <div class="metric"><b id="wins">0</b><small>Vitórias demo</small></div>
           <div class="metric"><b id="losses">0</b><small>Derrotas demo</small></div>
+          <div class="metric"><b id="nextStake">0,35</b><small>Próxima stake estimada</small></div>
+          <div class="metric"><b id="martingaleLevel">0/2</b><small>Nível do martingale</small></div>
         </div>
-        <p class="hint" id="riskState">Proteções ativas: limite de sessão, limite de perdas consecutivas e uma posição de cada vez.</p>
+        <p class="hint" id="martingaleStatus">Martingale aguardando a primeira operação.</p>
+        <p class="hint" id="riskState">Sem limite fixo de quantidade de operações. Proteções: limite de perda da sessão, até dois aumentos de martingale, pausa após três derrotas consecutivas e uma posição de cada vez.</p>
       </section>
 
       <section class="card">
@@ -209,11 +212,16 @@
   'use strict';
   const $ = (id) => document.getElementById(id);
   const PUBLIC_WS = 'wss://api.derivws.com/trading/v1/options/ws/public';
+  // Multiplicador fixo solicitado. O martingale é limitado a dois aumentos
+  // após a stake base; a trava de três derrotas seguidas continua ativa.
+  const MARTINGALE_MULTIPLIER = 2.20;
+  const MAX_MARTINGALE_LEVELS = 2;
+  const MAX_CONSECUTIVE_LOSSES = 3;
   const state = {
     ws:null, mode:'off', symbol:'R_10', pipSize:2, history:[], lastDigit:null,
     subscriptionId:null, balance:null, currency:null, balanceRequested:false, lastPrediction:null,
     pendingProposal:null, activeContract:null, auto:false, paused:false,
-    tickCount:0, session:{trades:0,wins:0,losses:0,pl:0,lossStreak:0},
+    tickCount:0, session:{trades:0,wins:0,losses:0,pl:0,lossStreak:0,martingaleStep:0,lastStake:0},
     log:[], learner:null, demoUrl:null, requestSeq:20, lastTradeTick:-100000,
     pingTimer:null, staleTimer:null, reconnectTimer:null, reconnectAttempts:0,
     manualDisconnect:false, lastTickAt:0, demoAuth:null,
@@ -236,6 +244,31 @@
 
   function saveStore(){
     try { localStorage.setItem(STORE_KEY,JSON.stringify(store)); } catch(_) { addLog('Não foi possível salvar o aprendizado neste navegador.','warn'); }
+  }
+  function roundStake(value){
+    if(!Number.isFinite(value))return NaN;
+    return Math.round((value+Number.EPSILON)*100)/100;
+  }
+  function getBaseStake(){
+    const value=Number($('stake').value);
+    return Number.isFinite(value)?value:NaN;
+  }
+  function getNextStake(){
+    const base=getBaseStake();
+    const step=Number(state.session.martingaleStep)||0;
+    if(!Number.isFinite(base)||base<0.35||step<0||step>MAX_MARTINGALE_LEVELS)return NaN;
+    return roundStake(base*Math.pow(MARTINGALE_MULTIPLIER,step));
+  }
+  function renderMartingaleStatus(){
+    const amount=getNextStake();
+    const step=Number(state.session.martingaleStep)||0;
+    if($('nextStake'))$('nextStake').textContent=Number.isFinite(amount)?amount.toFixed(2).replace('.',','):'BLOQ.';
+    if($('martingaleLevel'))$('martingaleLevel').textContent=`${step}/${MAX_MARTINGALE_LEVELS}`;
+    if($('martingaleStatus')){
+      if(step===0)$('martingaleStatus').textContent='Nível base: próxima entrada usa a stake inicial.';
+      else if(Number.isFinite(amount))$('martingaleStatus').textContent=`Após ${step} derrota(s), próxima entrada calculada em ${amount.toFixed(2)} ${state.currency||''} (${MARTINGALE_MULTIPLIER.toFixed(2)}x por nível).`;
+      else $('martingaleStatus').textContent='Progressão bloqueada: limite de níveis do martingale atingido.';
+    }
   }
   function freshLearner(){return {w:[0,0,0,0,0,0,0,0],n:0,correct:0,brier:0,even:0,odd:0,rolling:[],last100:[]};}
   function getLearner(symbol){
@@ -471,6 +504,7 @@
     $('wins').textContent=String(state.session.wins);$('losses').textContent=String(state.session.losses);
     $('sessionPL').textContent=state.session.pl.toFixed(2);
     $('sessionPL').style.color=state.session.pl>0?'var(--green)':state.session.pl<0?'var(--red)':'var(--text)';
+    renderMartingaleStatus();
   }
   function onTick(tick){
     if(tick.symbol&&tick.symbol!==state.symbol)return;
@@ -593,14 +627,17 @@
     const prob=Math.max(pred.pEven,1-pred.pEven),minSamples=Math.max(250,Number($('minSamples').value));
     if(!state.neuralResult||!state.neuralResult.eligible_for_demo_trade||Number(state.neuralResult.forecast_count||0)<minSamples||prob<getThreshold())return;
     if(state.tickCount-state.lastTradeTick<5)return;
-    if(state.session.trades>=Number($('maxTrades').value)){pauseBot('Limite de operações da sessão atingido.');return;}
     if(state.session.pl<=-Math.abs(Number($('maxLoss').value))){pauseBot('Limite de perda da sessão atingido.');return;}
-    if(state.session.lossStreak>=3){pauseBot('Três perdas consecutivas. Bot pausado por proteção.');return;}
+    if(state.session.lossStreak>=MAX_CONSECUTIVE_LOSSES){pauseBot('Limite de derrotas consecutivas atingido.');return;}
+    const step=Number(state.session.martingaleStep)||0;
+    if(step>MAX_MARTINGALE_LEVELS){pauseBot('Limite de níveis do martingale atingido.');return;}
     const type=pred.pEven>=.5?'DIGITEVEN':'DIGITODD';
-    const amount=Number($('stake').value);
-    if(!Number.isFinite(amount)||amount<.35){pauseBot('Valor mínimo configurado inválido (mínimo 0,35).');return;}
-    state.pendingProposal={type,prob,amount,symbol:state.symbol,tick:state.tickCount};
+    const baseStake=getBaseStake();
+    const amount=getNextStake();
+    if(!Number.isFinite(baseStake)||baseStake<.35||!Number.isFinite(amount)||amount<.35){pauseBot('Stake inválida. Use uma stake base de pelo menos 0,35.');return;}
+    state.pendingProposal={type,prob,amount,baseStake,martingaleStep:step,symbol:state.symbol,tick:state.tickCount};
     state.lastTradeTick=state.tickCount;
+    addLog(`Solicitando ${type==='DIGITEVEN'?'PAR':'ÍMPAR'}: stake ${amount.toFixed(2)} ${state.currency} · martingale ${step}/${MAX_MARTINGALE_LEVELS}.`);
     send({proposal:1,amount,basis:'stake',contract_type:type,currency:state.currency,duration:1,duration_unit:'t',underlying_symbol:state.symbol,req_id:nextId()});
   }
   function handleProposal(data){
@@ -630,7 +667,11 @@
       addLog(`Sem vantagem: previsão ${(currentProb*100).toFixed(1)}%, ponto de equilíbrio + margem ${(required*100).toFixed(1)}%.`);
       return;
     }
-    addLog(`Proposta aprovada (${pending.type==='DIGITEVEN'?'PAR':'ÍMPAR'}); enviando compra demo.`);
+    if(pending.martingaleStep!==(Number(state.session.martingaleStep)||0)){
+      addLog('Compra cancelada: o nível do martingale mudou durante a proposta.','warn');return;
+    }
+    state.session.lastStake=pending.amount;
+    addLog(`Proposta aprovada (${pending.type==='DIGITEVEN'?'PAR':'ÍMPAR'}); comprando por ${pending.amount.toFixed(2)} ${state.currency||''} · nível ${pending.martingaleStep}/${MAX_MARTINGALE_LEVELS}.`);
     send({buy:p.id,price:ask,req_id:nextId()});
   }
   function handleBuy(data){
@@ -644,12 +685,19 @@
     const ended=Boolean(c.is_sold)||Boolean(c.is_expired)||c.status==='won'||c.status==='lost'||c.status==='sold';
     if(!ended)return;
     const profit=Number(c.profit)||0;state.session.pl+=profit;
-    if(profit>0){state.session.wins+=1;state.session.lossStreak=0;addLog(`Contrato encerrado com lucro ${profit.toFixed(2)} ${state.currency||''}.`,'win');}
-    else{state.session.losses+=1;state.session.lossStreak+=1;addLog(`Contrato encerrado com resultado ${profit.toFixed(2)} ${state.currency||''}.`,'loss');}
+    if(profit>0){
+      state.session.wins+=1;state.session.lossStreak=0;state.session.martingaleStep=0;
+      addLog(`Contrato encerrado com lucro ${profit.toFixed(2)} ${state.currency||''}. Martingale reiniciado para a stake base.`,'win');
+    }else{
+      state.session.losses+=1;state.session.lossStreak+=1;state.session.martingaleStep+=1;
+      const next=getNextStake();
+      if(Number.isFinite(next))addLog(`Contrato encerrado com resultado ${profit.toFixed(2)} ${state.currency||''}. Próxima stake: ${next.toFixed(2)} (${MARTINGALE_MULTIPLIER.toFixed(2)}x).`,'loss');
+      else addLog(`Contrato encerrado com resultado ${profit.toFixed(2)} ${state.currency||''}. Limite de níveis do martingale atingido.`,'loss');
+    }
     state.activeContract=null;renderStats();
     if(state.session.pl<=-Math.abs(Number($('maxLoss').value)))pauseBot('Limite de perda da sessão atingido.');
-    else if(state.session.lossStreak>=3)pauseBot('Três perdas consecutivas.');
-    else if(state.session.trades>=Number($('maxTrades').value))pauseBot('Limite de operações atingido.');
+    else if(state.session.lossStreak>=MAX_CONSECUTIVE_LOSSES)pauseBot('Três derrotas consecutivas. Martingale pausado por proteção.');
+    else if(state.session.martingaleStep>MAX_MARTINGALE_LEVELS)pauseBot('Limite de níveis do martingale atingido.');
   }
   function pauseBot(reason){state.paused=true;state.auto=false;state.pendingProposal=null;$('autoTrade').checked=false;addLog(reason,'warn');$('riskState').textContent='BOT PAUSADO: '+reason;}
   function disconnectNow(){
@@ -682,6 +730,7 @@
     }else{state.auto=false;addLog('Operação automática desativada.');}
   });
   $('symbol').addEventListener('change',switchSymbol);
+  $('stake').addEventListener('input',renderMartingaleStatus);
   $('minSamples').addEventListener('change',()=>{if(state.lastPrediction)updatePredictionUI(state.lastPrediction);});
   $('clearLog').addEventListener('click',()=>{state.log=[];$('eventLog').innerHTML='<div class="muted">Tela limpa.</div>';});
   window.addEventListener('beforeunload',()=>{saveStore();state.manualDisconnect=true;clearConnectionTimers();if(state.ws)state.ws.close();});
