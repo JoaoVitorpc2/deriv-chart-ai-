@@ -123,7 +123,21 @@
           <div class="metric"><b id="evenSamples">0</b><small>Par observados</small></div>
           <div class="metric"><b id="oddSamples">0</b><small>Ímpar observados</small></div>
         </div>
-        <div class="notice">A IA atualiza seus pesos após cada novo tick usando o resultado real. O histórico, os pesos e as métricas ficam salvos neste navegador por ativo. Isso mede e adapta o modelo; não cria previsibilidade onde o mercado não oferece vantagem estatística.</div>
+        <div class="notice">Seis redes neurais independentes analisam as janelas de 10, 25, 50, 75, 100 e 1000 ticks. Cada rede só aprende depois de receber o resultado real seguinte. Os 1000 ticks históricos servem como contexto inicial e não são contados como previsões avaliadas. O modelo mede desempenho; não cria previsibilidade onde o mercado não oferece vantagem estatística.</div>
+      </section>
+
+      <section class="card">
+        <div class="topline"><h2>Rede neural multijanelas</h2><span class="tag">6 MÓDULOS</span></div>
+        <div id="neuralWindows" class="metrics">
+          <div class="metric"><b>10 ticks</b><small>Aguardando conexão neural</small></div>
+          <div class="metric"><b>25 ticks</b><small>Aguardando conexão neural</small></div>
+          <div class="metric"><b>50 ticks</b><small>Aguardando conexão neural</small></div>
+          <div class="metric"><b>75 ticks</b><small>Aguardando conexão neural</small></div>
+          <div class="metric"><b>100 ticks</b><small>Aguardando conexão neural</small></div>
+          <div class="metric"><b>1000 ticks</b><small>Aguardando conexão neural</small></div>
+        </div>
+        <div id="neuralGuardian" class="notice warning">Neural Math Guardian: aguardando dados do servidor.</div>
+        <p class="hint">As seis redes são combinadas pelo desempenho fora da amostra. As janelas são sobrepostas, portanto não são tratadas como seis votos independentes.</p>
       </section>
 
       <section class="card">
@@ -138,12 +152,12 @@
         <div class="formgrid">
           <div class="field"><label for="symbol">Ativo sintético</label><select id="symbol"><option>R_10</option><option>R_25</option><option>R_50</option><option>R_75</option><option>R_100</option></select></div>
           <div class="field"><label for="minSamples">Mínimo de previsões para operar</label><select id="minSamples"><option value="150">150</option><option value="250" selected>250</option><option value="400">400</option><option value="600">600</option></select></div>
-          <div class="field"><label for="stake">Valor por operação</label><input id="stake" type="number" min="0.35" step="0.01" value="0.35" inputmode="decimal"></div>
-          <div class="field"><label for="maxTrades">Máximo de operações na sessão</label><input id="maxTrades" type="number" min="1" max="100" value="10" inputmode="numeric"></div>
+          <div class="field"><label for="stake">Stake base (operação inicial)</label><input id="stake" type="number" min="0.35" step="0.01" value="0.35" inputmode="decimal"></div>
+          <div class="field"><label for="martingaleMultiplier">Multiplicador após derrota</label><input id="martingaleMultiplier" type="text" value="2,20x" readonly aria-readonly="true"></div>
           <div class="field"><label for="maxLoss">Limite de perda da sessão</label><input id="maxLoss" type="number" min="0.35" step="0.01" value="1.05" inputmode="decimal"></div>
           <div class="field"><label for="minEdge">Margem acima do ponto de equilíbrio</label><select id="minEdge"><option value="0.01">1%</option><option value="0.02">2%</option><option value="0.025" selected>2,5%</option><option value="0.04">4%</option></select></div>
         </div>
-        <p class="hint">Sem martingale. Uma operação aberta por vez. A compra só é autorizada quando a probabilidade estimada supera o ponto de equilíbrio do pagamento da Deriv mais a margem configurada.</p>
+        <p class="hint">Quantidade de operações sem limite fixo. Martingale de 2,20x após cada derrota, com até dois aumentos; após uma vitória, volta à stake base. Uma operação aberta por vez. O limite de perda da sessão e a pausa após três derrotas consecutivas continuam ativos.</p>
       </section>
 
       <section class="card">
@@ -171,8 +185,11 @@
         <div class="metrics" style="margin-top:12px">
           <div class="metric"><b id="wins">0</b><small>Vitórias demo</small></div>
           <div class="metric"><b id="losses">0</b><small>Derrotas demo</small></div>
+          <div class="metric"><b id="nextStake">0,35</b><small>Próxima stake estimada</small></div>
+          <div class="metric"><b id="martingaleLevel">0/2</b><small>Nível do martingale</small></div>
         </div>
-        <p class="hint" id="riskState">Proteções ativas: limite de sessão, limite de perdas consecutivas e uma posição de cada vez.</p>
+        <p class="hint" id="martingaleStatus">Martingale aguardando a primeira operação.</p>
+        <p class="hint" id="riskState">Sem limite fixo de quantidade de operações. Proteções: limite de perda da sessão, até dois aumentos de martingale, pausa após três derrotas consecutivas e uma posição de cada vez.</p>
       </section>
 
       <section class="card">
@@ -195,22 +212,111 @@
   'use strict';
   const $ = (id) => document.getElementById(id);
   const PUBLIC_WS = 'wss://api.derivws.com/trading/v1/options/ws/public';
+  // Multiplicador fixo solicitado. O martingale é limitado a dois aumentos
+  // após a stake base; a trava de três derrotas seguidas continua ativa.
+  const MARTINGALE_MULTIPLIER = 2.20;
+  const MAX_MARTINGALE_LEVELS = 2;
+  const MAX_CONSECUTIVE_LOSSES = 3;
   const state = {
     ws:null, mode:'off', symbol:'R_10', pipSize:2, history:[], lastDigit:null,
     subscriptionId:null, balance:null, currency:null, balanceRequested:false, lastPrediction:null,
     pendingProposal:null, activeContract:null, auto:false, paused:false,
-    tickCount:0, session:{trades:0,wins:0,losses:0,pl:0,lossStreak:0},
-    log:[], learner:null, demoUrl:null, requestSeq:20, lastTradeTick:-100000,
+    tickCount:0, session:{trades:0,wins:0,losses:0,pl:0,lossStreak:0,martingaleStep:0,lastStake:0},
+    log:[], learner:null, demoUrl:null, demoAccountId:null, requestSeq:20, lastTradeTick:-100000,
     pingTimer:null, staleTimer:null, reconnectTimer:null, reconnectAttempts:0,
-    manualDisconnect:false, lastTickAt:0, demoAuth:null
+    manualDisconnect:false, lastTickAt:0, demoAuth:null,
+    martingaleStorageKey:null, pendingBuyMeta:null, activeContractMeta:null,
+    contractSubscriptionId:null, settledContractIds:new Set(),
+    neuralClientId:null, neuralSeq:0, neuralQueue:Promise.resolve(), neuralResult:null,
+    neuralGeneration:0, neuralBlocked:false
   };
   const STORE_KEY='derivEvenOddAI_v1';
   let store={learners:{}};
   try { store=Object.assign(store,JSON.parse(localStorage.getItem(STORE_KEY)||'{}')); } catch(_) {}
   if(!store.learners) store.learners={};
+  const NEURAL_CLIENT_KEY='derivEvenOddNeuralClient_v2';
+  try{
+    let savedClient=localStorage.getItem(NEURAL_CLIENT_KEY);
+    if(!savedClient){
+      savedClient=(window.crypto&&window.crypto.randomUUID)?window.crypto.randomUUID().replace(/-/g,''):(String(Date.now())+String(Math.random()).slice(2));
+      localStorage.setItem(NEURAL_CLIENT_KEY,savedClient);
+    }
+    state.neuralClientId=savedClient;
+  }catch(_){state.neuralClientId='client'+String(Date.now())+String(Math.random()).slice(2);}
 
   function saveStore(){
     try { localStorage.setItem(STORE_KEY,JSON.stringify(store)); } catch(_) { addLog('Não foi possível salvar o aprendizado neste navegador.','warn'); }
+  }
+  function roundStake(value){
+    if(!Number.isFinite(value))return NaN;
+    return Math.round((value+Number.EPSILON)*100)/100;
+  }
+  function getBaseStake(){
+    const value=Number($('stake').value);
+    return Number.isFinite(value)?value:NaN;
+  }
+  function getNextStake(){
+    const base=getBaseStake();
+    const step=Number(state.session.martingaleStep)||0;
+    if(!Number.isFinite(base)||base<0.35||step<0||step>MAX_MARTINGALE_LEVELS)return NaN;
+    return roundStake(base*Math.pow(MARTINGALE_MULTIPLIER,step));
+  }
+  function renderMartingaleStatus(){
+    const amount=getNextStake();
+    const step=Number(state.session.martingaleStep)||0;
+    if($('nextStake'))$('nextStake').textContent=Number.isFinite(amount)?amount.toFixed(2).replace('.',','):'BLOQ.';
+    if($('martingaleLevel'))$('martingaleLevel').textContent=`${step}/${MAX_MARTINGALE_LEVELS}`;
+    if($('martingaleStatus')){
+      if(step===0)$('martingaleStatus').textContent='Nível base: próxima entrada usa a stake inicial.';
+      else if(Number.isFinite(amount))$('martingaleStatus').textContent=`Após ${step} derrota(s), próxima entrada calculada em ${amount.toFixed(2)} ${state.currency||''} (${MARTINGALE_MULTIPLIER.toFixed(2)}x por nível).`;
+      else $('martingaleStatus').textContent='Progressão bloqueada: limite de níveis do martingale atingido.';
+    }
+  }
+  function makeMartingaleStorageKey(accountId,symbol){
+    return `derivEvenOddMartingale_v2:${String(accountId||'unknown')}:${String(symbol||'R_10')}`;
+  }
+  function persistMartingaleState(){
+    if(!state.martingaleStorageKey)return;
+    try{
+      const payload={
+        trades:state.session.trades,wins:state.session.wins,losses:state.session.losses,
+        pl:state.session.pl,lossStreak:state.session.lossStreak,
+        martingaleStep:state.session.martingaleStep,lastStake:state.session.lastStake,
+        activeContract:state.activeContract,activeContractMeta:state.activeContractMeta,
+        settledIds:Array.from(state.settledContractIds).slice(-50),savedAt:Date.now()
+      };
+      localStorage.setItem(state.martingaleStorageKey,JSON.stringify(payload));
+    }catch(e){addLog('Não foi possível salvar o estado do martingale neste navegador.','warn');}
+  }
+  function loadMartingaleState(accountId,symbol){
+    state.martingaleStorageKey=makeMartingaleStorageKey(accountId,symbol);
+    try{
+      const saved=JSON.parse(localStorage.getItem(state.martingaleStorageKey)||'null');
+      state.session={trades:0,wins:0,losses:0,pl:0,lossStreak:0,martingaleStep:0,lastStake:0};
+      state.activeContract=null;state.activeContractMeta=null;state.settledContractIds=new Set();
+      if(saved&&typeof saved==='object'){
+        for(const key of ['trades','wins','losses','pl','lossStreak','lastStake']){
+          const n=Number(saved[key]);if(Number.isFinite(n))state.session[key]=n;
+        }
+        const step=Number(saved.martingaleStep);
+        if(Number.isInteger(step)&&step>=0&&step<=MAX_MARTINGALE_LEVELS+1)state.session.martingaleStep=step;
+        if(saved.activeContract!==null&&saved.activeContract!==undefined)state.activeContract=String(saved.activeContract);
+        if(saved.activeContractMeta&&typeof saved.activeContractMeta==='object')state.activeContractMeta=saved.activeContractMeta;
+        if(Array.isArray(saved.settledIds))state.settledContractIds=new Set(saved.settledIds.map(String).slice(-50));
+        addLog(`Martingale restaurado para ${symbol}: nível ${state.session.martingaleStep}/${MAX_MARTINGALE_LEVELS}.`);
+      }else addLog(`Martingale iniciado na stake-base para ${symbol}.`);
+    }catch(e){
+      state.session={trades:0,wins:0,losses:0,pl:0,lossStreak:0,martingaleStep:0,lastStake:0};
+      state.activeContract=null;state.activeContractMeta=null;state.settledContractIds=new Set();
+      addLog('Estado salvo do martingale inválido; sessão reiniciada na stake-base.','warn');
+    }
+    renderStats();
+  }
+  function isApiTrue(value){return value===true||value===1||value==='1';}
+  function isContractSettled(contract){
+    const status=String(contract.status||'').toLowerCase();
+    return isApiTrue(contract.is_sold)||isApiTrue(contract.is_expired)||
+      ['won','lost','sold','expired','settled','closed'].includes(status);
   }
   function freshLearner(){return {w:[0,0,0,0,0,0,0,0],n:0,correct:0,brier:0,even:0,odd:0,rolling:[],last100:[]};}
   function getLearner(symbol){
@@ -327,15 +433,108 @@
     if(digit%2===0)state.learner.even+=1;else state.learner.odd+=1;
   }
   function updatePredictionUI(pred){
+    if(!pred||!Number.isFinite(pred.pEven)){
+      $('signalLabel').textContent='Aguardando análise neural';
+      $('signalMain').textContent='AGUARDANDO';$('signalMain').className='signal-main wait';
+      $('confidence').textContent='—';$('signalNote').textContent='Conecte o fluxo de ticks para iniciar as seis janelas.';
+      return;
+    }
     const p=pred.pEven, odd=1-p, evenPct=(p*100).toFixed(1),oddPct=(odd*100).toFixed(1);
     $('evenBar').style.width=evenPct+'%';$('oddBar').style.width=oddPct+'%';$('evenPct').textContent=evenPct.replace('.',',')+'%';$('oddPct').textContent=oddPct.replace('.',',')+'%';
-    const side=p>=.5?'PAR':'ÍMPAR', prob=Math.max(p,odd), l=state.learner;
-    const enough=l.n>=Number($('minSamples').value);
-    const candidate=prob>=.55&&enough;
-    $('signalLabel').textContent='PREVISÃO PARA O PRÓXIMO TICK';
+    const side=p>=.5?'PAR':'ÍMPAR', prob=Math.max(p,odd);
+    const neural=state.neuralResult;
+    const samples=neural?Number(neural.forecast_count||0):Number(pred.samples||0);
+    const minimum=Math.max(250,Number($('minSamples').value)||250);
+    const eligible=Boolean(neural&&neural.eligible_for_demo_trade);
+    $('signalLabel').textContent='PREVISÃO NEURAL PARA O PRÓXIMO TICK';
     $('signalMain').textContent=side;$('signalMain').className='signal-main '+(side==='PAR'?'even':'odd');
     $('confidence').textContent='Probabilidade estimada: '+(prob*100).toFixed(1).replace('.',',')+'%';
-    $('signalNote').textContent=!enough?`Aguardando ${$('minSamples').value} previsões avaliadas: ${l.n}/${$('minSamples').value}. Não operar.`:(prob<.55?'Amostra atingida, mas a confiança está abaixo de 55%. Aguardar; não forçar operação.':'Amostra e confiança mínimas atingidas. A operação ainda depende do pagamento e da margem da Deriv.');
+    if(eligible){
+      $('signalNote').textContent='Filtros estatísticos e matemáticos aprovados. A compra ainda depende do payout e da margem da Deriv.';
+    }else if(neural&&neural.trade_block_reason){
+      $('signalNote').textContent=neural.trade_block_reason+` (${samples}/${minimum} previsões avaliadas).`;
+    }else{
+      $('signalNote').textContent=`Aguardando feedback fora da amostra: ${samples}/${minimum} previsões avaliadas. Não operar.`;
+    }
+  }
+
+  function renderNeuralModules(result){
+    const container=$('neuralWindows');
+    if(!container)return;
+    if(!result||!Array.isArray(result.modules)){
+      container.innerHTML=[10,25,50,75,100,1000].map(w=>`<div class="metric"><b>${w} ticks</b><small>Aguardando dados</small></div>`).join('');
+      $('neuralGuardian').textContent='Neural Math Guardian: aguardando resposta do servidor.';
+      $('neuralGuardian').className='notice warning';
+      return;
+    }
+    container.innerHTML=result.modules.map(m=>{
+      const accuracy=m.accuracy===null||m.accuracy===undefined?'—':(Number(m.accuracy)*100).toFixed(1).replace('.',',')+'%';
+      const brier=m.brier===null||m.brier===undefined?'—':Number(m.brier).toFixed(3);
+      const prob=m.ready?(Number(m.p_even)*100).toFixed(1).replace('.',',')+'% PAR':'Contexto incompleto';
+      const weight=m.ensemble_weight===undefined?0:Number(m.ensemble_weight);
+      return `<div class="metric"><b>${m.window} ticks</b><small>${prob} · ${m.samples||0} previsões</small><small>Acerto: ${accuracy} · Brier: ${brier}</small><small>Peso: ${(weight*100).toFixed(1).replace('.',',')}%</small></div>`;
+    }).join('');
+    const guard=result.math_guard||{};
+    const ok=guard.ok===true&&Number(guard.tick_gaps||0)===0;
+    $('neuralGuardian').textContent=ok
+      ?`Neural Math Guardian: OK · valores finitos · dimensões válidas · probabilidades normalizadas · lacunas: ${guard.tick_gaps||0}`
+      :`Neural Math Guardian: BLOQUEIO · lacunas: ${guard.tick_gaps||0} · erros: ${guard.errors||0}`;
+    $('neuralGuardian').className='notice '+(ok?'':'warning');
+  }
+
+  function renderNeuralStats(result){
+    if(!result)return;
+    const total=Number(result.forecast_count||0);
+    const accuracy=result.accuracy===null||result.accuracy===undefined?null:Number(result.accuracy)*100;
+    const recent=result.recent_accuracy===null||result.recent_accuracy===undefined?null:Number(result.recent_accuracy)*100;
+    const brier=result.recent_brier===null||result.recent_brier===undefined?null:Number(result.recent_brier);
+    $('accuracy').textContent=accuracy===null?'—':accuracy.toFixed(1).replace('.',',')+'%';
+    $('forecastCount').textContent=String(total);
+    $('recentAccuracy').textContent=recent===null?'—':recent.toFixed(1).replace('.',',')+'%';
+    $('brierScore').textContent=brier===null?'—':brier.toFixed(3).replace('.',',');
+  }
+
+  function seedNeuralHistory(digits){
+    const symbol=state.symbol, generation=state.neuralGeneration, snapshot=digits.slice(-1000);
+    state.neuralSeq=0;state.neuralResult=null;state.neuralBlocked=true;
+    state.neuralQueue=state.neuralQueue.then(async()=>{
+      if(generation!==state.neuralGeneration||symbol!==state.symbol)return;
+      const result=await apiPost('/api/neural/seed',{client_id:state.neuralClientId,symbol,digits:snapshot});
+      if(generation!==state.neuralGeneration||symbol!==state.symbol)return;
+      state.neuralSeq=0;state.neuralBlocked=false;
+      renderNeuralModules(null);
+      addLog(`Motor neural sincronizado com ${result.history_size} ticks de contexto.`);
+    }).catch(e=>{
+      state.neuralBlocked=true;state.auto=false;$('autoTrade').checked=false;
+      addLog('Falha ao sincronizar o motor neural: '+e.message,'warn');
+    });
+  }
+
+  function queueNeuralTick(digit){
+    const symbol=state.symbol, generation=state.neuralGeneration;
+    state.neuralQueue=state.neuralQueue.then(async()=>{
+      if(generation!==state.neuralGeneration||symbol!==state.symbol||state.neuralBlocked)return;
+      const seq=state.neuralSeq+1;
+      const result=await apiPost('/api/neural/tick',{client_id:state.neuralClientId,symbol,seq,digit});
+      if(generation!==state.neuralGeneration||symbol!==state.symbol)return;
+      if(result.duplicate){
+        state.neuralBlocked=true;state.auto=false;$('autoTrade').checked=false;
+        addLog('Resposta duplicada do motor neural. Negociação bloqueada até sincronizar novamente.','warn');return;
+      }
+      state.neuralSeq=seq;
+      state.neuralResult=result;
+      state.lastPrediction={pEven:Number(result.ensemble.p_even),samples:Number(result.forecast_count||0),eligible:Boolean(result.eligible_for_demo_trade)};
+      renderNeuralStats(result);renderNeuralModules(result);updatePredictionUI(state.lastPrediction);
+      if(state.auto&&state.mode==='demo'&&!state.paused&&result.eligible_for_demo_trade){
+        maybeRequestTrade(state.lastPrediction);
+      }
+    }).catch(e=>{
+      if(generation!==state.neuralGeneration)return;
+      state.neuralBlocked=true;state.auto=false;$('autoTrade').checked=false;
+      addLog('Motor neural indisponível ou fora de sincronismo; operação bloqueada: '+e.message,'warn');
+      $('neuralGuardian').textContent='Neural Math Guardian: sem resposta válida do servidor. Reconecte o fluxo para sincronizar.';
+      $('neuralGuardian').className='notice warning';
+    });
   }
   function renderDigits(){
     const arr=state.history.slice(-30).reverse();
@@ -343,44 +542,40 @@
     $('tickCounter').textContent=state.tickCount+' ticks';
   }
   function renderStats(){
-    const l=state.learner, total=l.n, acc=total?100*l.correct/total:null;
-    const recent=l.rolling.slice(-100), recentAcc=recent.length?100*recent.filter(x=>x.hit).length/recent.length:null;
-    const recentBrier=recent.length?recent.reduce((s,x)=>s+x.brier,0)/recent.length:null;
-    $('accuracy').textContent=acc===null?'—':acc.toFixed(1).replace('.',',')+'%';
-    $('forecastCount').textContent=String(total);
-    $('recentAccuracy').textContent=recentAcc===null?'—':recentAcc.toFixed(1).replace('.',',')+'%';
-    $('brierScore').textContent=recentBrier===null?'—':recentBrier.toFixed(3).replace('.',',');
+    const l=state.learner;
+    if(!state.neuralResult){
+      $('accuracy').textContent='—';$('forecastCount').textContent='0';
+      $('recentAccuracy').textContent='—';$('brierScore').textContent='—';
+    }else{renderNeuralStats(state.neuralResult);}
     $('evenSamples').textContent=String(l.even);$('oddSamples').textContent=String(l.odd);
     $('tradeCount').textContent=String(state.session.trades);
     $('wins').textContent=String(state.session.wins);$('losses').textContent=String(state.session.losses);
     $('sessionPL').textContent=state.session.pl.toFixed(2);
     $('sessionPL').style.color=state.session.pl>0?'var(--green)':state.session.pl<0?'var(--red)':'var(--text)';
+    renderMartingaleStatus();
   }
   function onTick(tick){
     if(tick.symbol&&tick.symbol!==state.symbol)return;
     if(Number.isFinite(Number(tick.pip_size)))state.pipSize=Number(tick.pip_size);
     const digit=lastDigitFromQuote(tick.quote,state.pipSize);if(digit===null)return;
-    learnFromOutcome(digit);
     state.history.push(digit);if(state.history.length>1200)state.history.shift();
     state.lastDigit=digit;state.tickCount++;state.lastTickAt=Date.now();
-    const pred=predictNext();state.lastPrediction=pred;
-    updatePredictionUI(pred);renderDigits();renderStats();
-    const min=Number($('minSamples').value);
-    if(state.auto&&state.mode==='demo'&&!state.paused&&state.learner.n>=min)maybeRequestTrade(pred);
+    if(digit%2===0)state.learner.even+=1;else state.learner.odd+=1;
+    renderDigits();renderStats();
+    queueNeuralTick(digit);
   }
   function onHistory(data){
     const h=data.history||{};const prices=h.prices||[];
     const pip=data.pip_size??h.pip_size??state.pipSize;state.pipSize=Number(pip)||state.pipSize;
     const digits=prices.map(q=>lastDigitFromQuote(q,state.pipSize)).filter(d=>d!==null);
     state.history=digits.slice(-1000);state.tickCount=state.history.length;
-    state.lastPrediction=null;
-    // Historical quotes initialize context only; they are not counted as successful model forecasts.
-    renderDigits();renderStats();
-    if(state.history.length){const pred=predictNext();state.lastPrediction=pred;updatePredictionUI(pred);addLog(`${state.history.length} ticks históricos carregados para ${state.symbol}.`);}
+    state.lastPrediction=null;state.neuralResult=null;state.learner.even=state.history.filter(d=>d%2===0).length;state.learner.odd=state.history.filter(d=>d%2!==0).length;
+    renderDigits();renderStats();renderNeuralModules(null);updatePredictionUI(null);
+    if(state.history.length){seedNeuralHistory(state.history.slice());addLog(`${state.history.length} ticks históricos carregados para ${state.symbol}.`);}
     else addLog('A Deriv não retornou histórico para este ativo.','warn');
   }
   function requestFeed(){
-    state.history=[];state.tickCount=0;state.subscriptionId=null;state.lastPrediction=null;
+    state.neuralGeneration++;state.neuralBlocked=true;state.history=[];state.tickCount=0;state.subscriptionId=null;state.lastPrediction=null;state.neuralResult=null;state.neuralSeq=0;
     const sym=state.symbol;
     send({ticks_history:sym,count:1000,end:'latest',style:'ticks',req_id:nextId()});
     send({ticks:sym,subscribe:1,req_id:nextId()});
@@ -409,8 +604,9 @@
       if(state.ws!==ws)return;
       let data;try{data=JSON.parse(event.data);}catch(_){return;}
       if(data.error){
-        addLog(data.error.message||'Erro retornado pela Deriv.','warn');
-        if(state.pendingProposal){state.pendingProposal=null;}
+        addLog((data.error.code?data.error.code+': ':'')+(data.error.message||'Erro retornado pela Deriv.'),'warn');
+        if(state.pendingProposal)state.pendingProposal=null;
+        if(state.pendingBuyMeta){state.pendingBuyMeta=null;persistMartingaleState();}
         return;
       }
       if(data.msg_type==='history'){onHistory(data);return;}
@@ -424,7 +620,10 @@
       }
       if(data.msg_type==='proposal'&&state.pendingProposal){handleProposal(data);return;}
       if(data.msg_type==='buy'&&data.buy){handleBuy(data);return;}
-      if(data.msg_type==='proposal_open_contract'&&data.proposal_open_contract){handleContract(data.proposal_open_contract);return;}
+      if(data.msg_type==='proposal_open_contract'&&data.proposal_open_contract){
+        if(data.subscription?.id)state.contractSubscriptionId=data.subscription.id;
+        handleContract(data.proposal_open_contract);return;
+      }
     };
     ws.onerror=()=>{addLog('Falha na conexão WebSocket. Verifique a rede e tente novamente.','warn');};
     ws.onclose=()=>{
@@ -469,6 +668,8 @@
       // Keep the PAT in memory only, so a reconnect can request a fresh one-time OTP.
       // It is never written to localStorage, sessionStorage, logs, or the server filesystem.
       state.demoAuth={token,appId,accountId};
+      state.demoAccountId=accountId;
+      loadMartingaleState(accountId,state.symbol);
       $('apiToken').value='';
       state.demoUrl=data.url;connectSocket(data.url,'demo');$('demoBox').classList.add('hidden');
     }catch(e){addLog(e.message,'warn');}
@@ -477,17 +678,20 @@
   function getThreshold(){return .55;}
   function maybeRequestTrade(pred){
     if(state.pendingProposal||state.activeContract||state.mode!=='demo'||!state.currency)return;
-    const l=state.learner,prob=Math.max(pred.pEven,1-pred.pEven),minSamples=Number($('minSamples').value);
-    if(l.n<minSamples||prob<getThreshold())return;
+    const prob=Math.max(pred.pEven,1-pred.pEven),minSamples=Math.max(250,Number($('minSamples').value));
+    if(!state.neuralResult||!state.neuralResult.eligible_for_demo_trade||Number(state.neuralResult.forecast_count||0)<minSamples||prob<getThreshold())return;
     if(state.tickCount-state.lastTradeTick<5)return;
-    if(state.session.trades>=Number($('maxTrades').value)){pauseBot('Limite de operações da sessão atingido.');return;}
     if(state.session.pl<=-Math.abs(Number($('maxLoss').value))){pauseBot('Limite de perda da sessão atingido.');return;}
-    if(state.session.lossStreak>=3){pauseBot('Três perdas consecutivas. Bot pausado por proteção.');return;}
+    if(state.session.lossStreak>=MAX_CONSECUTIVE_LOSSES){pauseBot('Limite de derrotas consecutivas atingido.');return;}
+    const step=Number(state.session.martingaleStep)||0;
+    if(step>MAX_MARTINGALE_LEVELS){pauseBot('Limite de níveis do martingale atingido.');return;}
     const type=pred.pEven>=.5?'DIGITEVEN':'DIGITODD';
-    const amount=Number($('stake').value);
-    if(!Number.isFinite(amount)||amount<.35){pauseBot('Valor mínimo configurado inválido (mínimo 0,35).');return;}
-    state.pendingProposal={type,prob,amount,symbol:state.symbol,tick:state.tickCount};
+    const baseStake=getBaseStake();
+    const amount=getNextStake();
+    if(!Number.isFinite(baseStake)||baseStake<.35||!Number.isFinite(amount)||amount<.35){pauseBot('Stake inválida. Use uma stake base de pelo menos 0,35.');return;}
+    state.pendingProposal={type,prob,amount,baseStake,martingaleStep:step,symbol:state.symbol,tick:state.tickCount};
     state.lastTradeTick=state.tickCount;
+    addLog(`Solicitando ${type==='DIGITEVEN'?'PAR':'ÍMPAR'}: stake ${amount.toFixed(2)} ${state.currency} · martingale ${step}/${MAX_MARTINGALE_LEVELS}.`);
     send({proposal:1,amount,basis:'stake',contract_type:type,currency:state.currency,duration:1,duration_unit:'t',underlying_symbol:state.symbol,req_id:nextId()});
   }
   function handleProposal(data){
@@ -495,6 +699,9 @@
     const pending=state.pendingProposal;state.pendingProposal=null;
     if(!state.auto||state.paused||state.mode!=='demo'){
       addLog('Compra cancelada: operação automática não está ativa na conta demo.');return;
+    }
+    if(!state.neuralResult||!state.neuralResult.eligible_for_demo_trade){
+      addLog('Compra cancelada: o ensemble neural não mantém os critérios estatísticos de entrada.');return;
     }
     // A chegada de um tick novo, sozinha, não invalida a proposta. Reavaliamos
     // a previsão mais recente e só seguimos se o lado continuar igual.
@@ -514,28 +721,69 @@
       addLog(`Sem vantagem: previsão ${(currentProb*100).toFixed(1)}%, ponto de equilíbrio + margem ${(required*100).toFixed(1)}%.`);
       return;
     }
-    addLog(`Proposta aprovada (${pending.type==='DIGITEVEN'?'PAR':'ÍMPAR'}); enviando compra demo.`);
+    if(pending.martingaleStep!==(Number(state.session.martingaleStep)||0)){
+      addLog('Compra cancelada: o nível do martingale mudou durante a proposta.','warn');return;
+    }
+    state.session.lastStake=pending.amount;
+    state.pendingBuyMeta={amount:pending.amount,step:pending.martingaleStep,symbol:pending.symbol,proposalId:p.id,askPrice:ask,createdAt:Date.now()};
+    persistMartingaleState();
+    addLog(`Proposta aprovada (${pending.type==='DIGITEVEN'?'PAR':'ÍMPAR'}); comprando por ${pending.amount.toFixed(2)} ${state.currency||''} · martingale ${pending.martingaleStep}/${MAX_MARTINGALE_LEVELS}.`);
     send({buy:p.id,price:ask,req_id:nextId()});
   }
   function handleBuy(data){
-    const buy=data.buy;if(!buy?.contract_id){addLog('A Deriv não confirmou a compra.','warn');return;}
-    state.session.trades+=1;state.activeContract=String(buy.contract_id);renderStats();
-    addLog(`Contrato demo ${buy.contract_id} comprado.`);
+    const buy=data.buy;if(!buy?.contract_id){state.pendingBuyMeta=null;persistMartingaleState();addLog('A Deriv não confirmou a compra.','warn');return;}
+    state.session.trades+=1;state.activeContract=String(buy.contract_id);
+    state.activeContractMeta=state.pendingBuyMeta||{amount:state.session.lastStake,step:state.session.martingaleStep,symbol:state.symbol};
+    state.pendingBuyMeta=null;persistMartingaleState();renderStats();
+    addLog(`Contrato demo ${buy.contract_id} comprado. Stake confirmada: ${Number(buy.buy_price??state.activeContractMeta.amount).toFixed(2)} ${state.currency||''}.`);
     send({proposal_open_contract:1,contract_id:buy.contract_id,subscribe:1,req_id:nextId()});
   }
   function handleContract(c){
     if(!state.activeContract||String(c.contract_id)!==String(state.activeContract))return;
-    const ended=Boolean(c.is_sold)||Boolean(c.is_expired)||c.status==='won'||c.status==='lost'||c.status==='sold';
-    if(!ended)return;
-    const profit=Number(c.profit)||0;state.session.pl+=profit;
-    if(profit>0){state.session.wins+=1;state.session.lossStreak=0;addLog(`Contrato encerrado com lucro ${profit.toFixed(2)} ${state.currency||''}.`,'win');}
-    else{state.session.losses+=1;state.session.lossStreak+=1;addLog(`Contrato encerrado com resultado ${profit.toFixed(2)} ${state.currency||''}.`,'loss');}
-    state.activeContract=null;renderStats();
-    if(state.session.pl<=-Math.abs(Number($('maxLoss').value)))pauseBot('Limite de perda da sessão atingido.');
-    else if(state.session.lossStreak>=3)pauseBot('Três perdas consecutivas.');
-    else if(state.session.trades>=Number($('maxTrades').value))pauseBot('Limite de operações atingido.');
+    if(!isContractSettled(c))return;
+    const contractId=String(c.contract_id);
+    if(state.settledContractIds.has(contractId))return;
+
+    let profit=Number(c.profit);
+    if(!Number.isFinite(profit)){
+      const buyPrice=Number(c.buy_price??state.activeContractMeta?.amount);
+      const sellPrice=Number(c.sell_price);
+      if(Number.isFinite(buyPrice)&&Number.isFinite(sellPrice))profit=sellPrice-buyPrice;
+    }
+    if(!Number.isFinite(profit)){
+      addLog(`Contrato ${contractId} já aparece encerrado, mas a Deriv não enviou P/L válido. Martingale não foi alterado; aguardando atualização.`, 'warn');
+      return;
+    }
+
+    state.settledContractIds.add(contractId);
+    if(state.contractSubscriptionId){send({forget:state.contractSubscriptionId,req_id:nextId()});state.contractSubscriptionId=null;}
+    state.session.pl=Number(state.session.pl||0)+profit;
+
+    if(profit>0.0000001){
+      state.session.wins+=1;state.session.lossStreak=0;state.session.martingaleStep=0;
+      addLog(`VITÓRIA: +${profit.toFixed(2)} ${state.currency||''}. Martingale reiniciado para a stake-base.`,'win');
+    }else if(profit< -0.0000001){
+      state.session.losses+=1;state.session.lossStreak+=1;
+      state.session.martingaleStep=Math.min(MAX_MARTINGALE_LEVELS+1,(Number(state.session.martingaleStep)||0)+1);
+      const next=getNextStake();
+      if(Number.isFinite(next))addLog(`DERROTA: ${profit.toFixed(2)} ${state.currency||''}. Próxima stake calculada: ${next.toFixed(2)} ${state.currency||''} (${MARTINGALE_MULTIPLIER.toFixed(2)}x; nível ${state.session.martingaleStep}/${MAX_MARTINGALE_LEVELS}).`,'loss');
+      else addLog(`DERROTA: ${profit.toFixed(2)} ${state.currency||''}. Limite de níveis do martingale atingido; novas entradas bloqueadas.`,'loss');
+    }else{
+      // A zero-result is not a loss: preserve the current Martingale level.
+      addLog(`Contrato encerrado sem lucro nem prejuízo (${profit.toFixed(2)}). Nível do martingale mantido em ${state.session.martingaleStep}/${MAX_MARTINGALE_LEVELS}.`);
+    }
+
+    state.activeContract=null;state.activeContractMeta=null;persistMartingaleState();renderStats();
+    const maxLoss=Math.abs(Number($('maxLoss').value));
+    if(Number.isFinite(maxLoss)&&maxLoss>0&&state.session.pl<=-maxLoss){
+      pauseBot(`Limite de perda da sessão atingido (${state.session.pl.toFixed(2)}). O martingale foi atualizado, mas a próxima entrada foi bloqueada pela proteção de perda.`);
+    }else if(state.session.lossStreak>=MAX_CONSECUTIVE_LOSSES){
+      pauseBot('Três derrotas consecutivas. Martingale pausado por proteção.');
+    }else if(state.session.martingaleStep>MAX_MARTINGALE_LEVELS){
+      pauseBot('Limite de níveis do martingale atingido. Reinicie a sessão somente após revisar o risco.');
+    }
   }
-  function pauseBot(reason){state.paused=true;state.auto=false;state.pendingProposal=null;$('autoTrade').checked=false;addLog(reason,'warn');$('riskState').textContent='BOT PAUSADO: '+reason;}
+  function pauseBot(reason){state.paused=true;state.auto=false;state.pendingProposal=null;$('autoTrade').checked=false;persistMartingaleState();addLog(reason,'warn');$('riskState').textContent='BOT PAUSADO: '+reason;}
   function disconnectNow(){
     if(state.activeContract){addLog('Aguarde o contrato demo aberto ser encerrado antes de desconectar.','warn');return;}
     state.manualDisconnect=true;clearConnectionTimers();state.demoAuth=null;
@@ -546,7 +794,10 @@
   }
   function switchSymbol(){
     if(state.activeContract||state.pendingProposal){addLog('Não altere o ativo enquanto houver operação ou proposta pendente.','warn');$('symbol').value=state.symbol;return;}
-    state.symbol=$('symbol').value;state.learner=getLearner(state.symbol);state.history=[];state.tickCount=0;state.lastPrediction=null;renderDigits();renderStats();
+    state.neuralGeneration++;state.neuralBlocked=true;state.symbol=$('symbol').value;state.learner=getLearner(state.symbol);state.history=[];state.tickCount=0;state.lastPrediction=null;state.neuralResult=null;state.neuralSeq=0;
+    if(state.demoAccountId)loadMartingaleState(state.demoAccountId,state.symbol);
+    else{state.session={trades:0,wins:0,losses:0,pl:0,lossStreak:0,martingaleStep:0,lastStake:0};renderStats();}
+    renderDigits();renderNeuralModules(null);updatePredictionUI(null);
     if(state.ws&&state.ws.readyState===WebSocket.OPEN){if(state.subscriptionId)send({forget:state.subscriptionId,req_id:nextId()});requestFeed();}
     else{$('signalLabel').textContent='Aguardando dados do mercado';$('signalMain').textContent='AGUARDANDO';$('signalMain').className='signal-main wait';$('confidence').textContent='—';$('signalNote').textContent='Conecte-se para carregar o histórico.';}
     addLog(`Ativo selecionado: ${state.symbol}.`);
@@ -566,12 +817,14 @@
     }else{state.auto=false;addLog('Operação automática desativada.');}
   });
   $('symbol').addEventListener('change',switchSymbol);
+  $('stake').addEventListener('input',renderMartingaleStatus);
+  $('maxLoss').addEventListener('input',()=>{renderMartingaleStatus();});
   $('minSamples').addEventListener('change',()=>{if(state.lastPrediction)updatePredictionUI(state.lastPrediction);});
   $('clearLog').addEventListener('click',()=>{state.log=[];$('eventLog').innerHTML='<div class="muted">Tela limpa.</div>';});
   window.addEventListener('beforeunload',()=>{saveStore();state.manualDisconnect=true;clearConnectionTimers();if(state.ws)state.ws.close();});
-  document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='hidden')saveStore();});
+  document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='hidden'){saveStore();persistMartingaleState();}});
   if('serviceWorker' in navigator){window.addEventListener('load',()=>navigator.serviceWorker.register('/sw.js').catch(()=>{}));}
-  renderStats();renderDigits();
+  renderStats();renderDigits();renderNeuralModules(null);updatePredictionUI(null);
 })();
 </script>
 </body>
