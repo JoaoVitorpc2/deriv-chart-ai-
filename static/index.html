@@ -118,8 +118,8 @@
       <section class="card">
         <div class="topline"><h2>Aprendizado e validação</h2><span class="tag">FEEDBACK CONTÍNUO</span></div>
         <div class="metrics">
-          <div class="metric"><b id="recentAccuracy">—</b><small>Acerto nas últimas 100 previsões</small></div>
-          <div class="metric"><b id="brierScore">—</b><small>Erro probabilístico (Brier)</small></div>
+          <div class="metric"><b id="recentAccuracy">—</b><small>Acerto nas últimas 250 previsões</small></div>
+          <div class="metric"><b id="brierScore">—</b><small>Brier recente · últimas 250 previsões</small><small id="brierComparison">Referência aleatória: 0,25000</small></div>
           <div class="metric"><b id="evenSamples">0</b><small>Par observados</small></div>
           <div class="metric"><b id="oddSamples">0</b><small>Ímpar observados</small></div>
         </div>
@@ -469,7 +469,7 @@
     }
     container.innerHTML=result.modules.map(m=>{
       const accuracy=m.accuracy===null||m.accuracy===undefined?'—':(Number(m.accuracy)*100).toFixed(1).replace('.',',')+'%';
-      const brier=m.brier===null||m.brier===undefined?'—':Number(m.brier).toFixed(3);
+      const brier=m.brier===null||m.brier===undefined?'—':Number(m.brier).toFixed(5);
       const prob=m.ready?(Number(m.p_even)*100).toFixed(1).replace('.',',')+'% PAR':'Contexto incompleto';
       const weight=m.ensemble_weight===undefined?0:Number(m.ensemble_weight);
       return `<div class="metric"><b>${m.window} ticks</b><small>${prob} · ${m.samples||0} previsões</small><small>Acerto: ${accuracy} · Brier: ${brier}</small><small>Peso: ${(weight*100).toFixed(1).replace('.',',')}%</small></div>`;
@@ -488,10 +488,21 @@
     const accuracy=result.accuracy===null||result.accuracy===undefined?null:Number(result.accuracy)*100;
     const recent=result.recent_accuracy===null||result.recent_accuracy===undefined?null:Number(result.recent_accuracy)*100;
     const brier=result.recent_brier===null||result.recent_brier===undefined?null:Number(result.recent_brier);
+    const brierN=Number(result.recent_brier_n||0);
+    const baseline=Number.isFinite(Number(result.brier_reference))?Number(result.brier_reference):0.25;
     $('accuracy').textContent=accuracy===null?'—':accuracy.toFixed(1).replace('.',',')+'%';
     $('forecastCount').textContent=String(total);
     $('recentAccuracy').textContent=recent===null?'—':recent.toFixed(1).replace('.',',')+'%';
-    $('brierScore').textContent=brier===null?'—':brier.toFixed(3).replace('.',',');
+    $('brierScore').textContent=brier===null?'—':brier.toFixed(5).replace('.',',');
+    if(brier===null){
+      $('brierComparison').textContent='Aguardando previsões avaliadas.';
+      $('brierComparison').style.color='var(--muted)';
+    }else{
+      const delta=brier-baseline;
+      const relation=Math.abs(delta)<0.000005?'próximo da referência':delta<0?'melhor que a referência':'pior que a referência';
+      $('brierComparison').textContent=`${brierN} amostras · referência 0,25000 · diferença ${delta>=0?'+':''}${delta.toFixed(5).replace('.',',')} (${relation})`;
+      $('brierComparison').style.color=delta< -0.000005?'var(--green)':delta>0.000005?'var(--red)':'var(--muted)';
+    }
   }
 
   function seedNeuralHistory(digits){
@@ -546,6 +557,8 @@
     if(!state.neuralResult){
       $('accuracy').textContent='—';$('forecastCount').textContent='0';
       $('recentAccuracy').textContent='—';$('brierScore').textContent='—';
+      $('brierComparison').textContent='Referência aleatória: 0,25000';
+      $('brierComparison').style.color='var(--muted)';
     }else{renderNeuralStats(state.neuralResult);}
     $('evenSamples').textContent=String(l.even);$('oddSamples').textContent=String(l.odd);
     $('tradeCount').textContent=String(state.session.trades);
