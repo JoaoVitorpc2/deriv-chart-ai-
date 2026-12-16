@@ -1,15 +1,35 @@
-"""Backend do Deriv Even/Odd AI.
+"""Deriv Even/Odd AI - backend com ensemble neural multijanelas.
 
-Compatível com o painel estático em /static e com a API REST atual
-Options Setup da Deriv. O backend só emite URLs WebSocket de DEMO.
+Compatibilidade:
+- Mantem os endpoints /api/accounts e /api/otp usados pelo painel atual.
+- Serve a interface em /static/index.html.
+- Disponibiliza a API neural em /api/neural/seed, /tick, /state e /reset.
+- O motor estatistico/neural e executado no servidor, sem negociar por conta propria.
+- As operacoes continuam sendo iniciadas pelo painel e devem permanecer em DEMO.
 
-Variáveis/segredos: o PAT é recebido por HTTPS no corpo de uma requisição,
-utilizado apenas em memória durante essa requisição e nunca gravado em disco.
+IMPORTANTE:
+O painel precisa enviar o historico e cada tick para /api/neural/* para utilizar
+as seis redes. Apenas substituir este main.py nao liga automaticamente o fluxo
+WebSocket do navegador ao motor neural; use a versao de index.html integrada.
+
+Persistencia:
+- Pesos, metricas e historico recente sao salvos em JSON local.
+- Em hospedagem com sistema de arquivos efemero, uma nova instancia/deploy pode
+  apagar esse arquivo. Para persistencia duravel, configure um Render Disk ou DB.
+- Nenhum PAT, senha ou OTP e persistido neste arquivo.
 """
 
 from __future__ import annotations
 
+import hashlib
+import json
+import math
+import os
+import random
 import re
+import threading
+import time
+from collections import deque
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, urlsplit
@@ -18,32 +38,44 @@ import httpx
 from fastapi import FastAPI, HTTPException, status
 from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
 
 
-# ---------------------------------------------------------------------------
-# Configuração
-# ---------------------------------------------------------------------------
+# =============================================================================
+# Configuracao geral
+# =============================================================================
 
 API_BASE = "https://api.derivws.com"
 APP_DIR = Path(__file__).resolve().parent
 STATIC_DIR = APP_DIR / "static"
 
-# O App ID da aplicação é enviado no cabeçalho Deriv-App-ID.
-# Aceitamos letras, números e separadores comuns; a Deriv confirma se existe.
+WINDOWS: tuple[int, ...] = (10, 25, 50, 75, 100, 1000)
+SYMBOLS = {"R_10", "R_25", "R_50", "R_75", "R_100"}
+FEATURE_COUNT = 14
+HIDDEN_UNITS = 8
+MIN_EVALUATIONS = 250
+ROLLING_SIZE = 250
+MAX_CLIENTS = 64
+MAX_TICKS_PER_SEED = 1000
+
 APP_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 ACCOUNT_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
-
+CLIENT_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{8,80}$")
 HTTP_TIMEOUT = httpx.Timeout(20.0, connect=8.0)
+
+STATE_FILE = Path(
+    os.getenv("NEURAL_STATE_PATH", "/tmp/deriv_evenodd_neural_state.json")
+)
 
 if not STATIC_DIR.is_dir():
     raise RuntimeError(
-        f"Pasta obrigatória não encontrada: {STATIC_DIR}. "
-        "Coloque index.html e os demais arquivos dentro de static/."
+        f"Pasta obrigatoria nao encontrada: {STATIC_DIR}. "
+        "Coloque index.html dentro de static/."
     )
 
 app = FastAPI(
     title="Deriv Even/Odd AI",
+    version="2.0.0",
     docs_url=None,
     redoc_url=None,
     openapi_url=None,
@@ -51,13 +83,11 @@ app = FastAPI(
 app.mount("/static", StaticFiles(directory=str(STATIC_DIR)), name="static")
 
 
-# ---------------------------------------------------------------------------
-# Modelos de entrada
-# ---------------------------------------------------------------------------
+# =============================================================================
+# Modelos de validacao de entrada
+# =============================================================================
 
 class Credentials(BaseModel):
-    """Credenciais temporárias enviadas pelo painel para uma chamada REST."""
-
     model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
 
     token: str = Field(min_length=10, max_length=4096)
@@ -67,17 +97,14 @@ class Credentials(BaseModel):
     @classmethod
     def validate_token(cls, value: str) -> str:
         if not value or any(ch.isspace() for ch in value):
-            raise ValueError("O token PAT não pode estar vazio nem conter espaços.")
+            raise ValueError("O token PAT nao pode estar vazio nem conter espacos.")
         return value
 
     @field_validator("app_id")
     @classmethod
     def validate_app_id(cls, value: str) -> str:
         if not APP_ID_PATTERN.fullmatch(value):
-            raise ValueError(
-                "Formato do App ID inválido. Use o identificador da aplicação "
-                "registrada na Deriv, sem espaços."
-            )
+            raise ValueError("Formato de App ID invalido. Use o ID da aplicacao Deriv, sem espacos.")
         return value
 
 
@@ -88,16 +115,68 @@ class OTPRequest(Credentials):
     @classmethod
     def validate_account_id(cls, value: str) -> str:
         if not ACCOUNT_ID_PATTERN.fullmatch(value):
-            raise ValueError("Formato do identificador da conta inválido.")
+            raise ValueError("Formato do identificador da conta invalido.")
         return value
 
 
-# ---------------------------------------------------------------------------
-# Funções auxiliares da API Deriv
-# ---------------------------------------------------------------------------
+class NeuralBase(BaseModel):
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    client_id: str = Field(min_length=8, max_length=80)
+    symbol: str = Field(min_length=2, max_length=16)
+
+    @field_validator("client_id")
+    @classmethod
+    def validate_client_id(cls, value: str) -> str:
+        if not CLIENT_ID_PATTERN.fullmatch(value):
+            raise ValueError("Identificador de sessao invalido.")
+        return value
+
+    @field_validator("symbol")
+    @classmethod
+    def validate_symbol(cls, value: str) -> str:
+        if value not in SYMBOLS:
+            raise ValueError("Ativo nao permitido neste projeto.")
+        return value
+
+
+class NeuralSeedRequest(NeuralBase):
+    digits: list[StrictInt] = Field(min_length=1, max_length=MAX_TICKS_PER_SEED)
+
+    @field_validator("digits")
+    @classmethod
+    def validate_digits(cls, values: list[int]) -> list[int]:
+        if any(isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= 9 for v in values):
+            raise ValueError("O historico deve conter somente digitos inteiros de 0 a 9.")
+        return values
+
+
+class NeuralTickRequest(NeuralBase):
+    seq: int = Field(strict=True, ge=1, le=2**63 - 1)
+    digit: int = Field(strict=True, ge=0, le=9)
+
+    @field_validator("digit")
+    @classmethod
+    def validate_digit(cls, value: int) -> int:
+        if isinstance(value, bool):
+            raise ValueError("Digito invalido.")
+        return value
+
+
+class NeuralStateRequest(NeuralBase):
+    pass
+
+
+class NeuralResetRequest(NeuralBase):
+    reset_weights: bool = False
+
+
+# =============================================================================
+# API REST Deriv - preserva o fluxo de autenticacao que ja funcionava
+# =============================================================================
+
 
 def _headers(token: str, app_id: str) -> dict[str, str]:
-    """Cabeçalhos exigidos pela Deriv para autenticação PAT."""
     return {
         "Authorization": f"Bearer {token}",
         "Deriv-App-ID": app_id,
@@ -108,45 +187,31 @@ def _headers(token: str, app_id: str) -> dict[str, str]:
 def _extract_error_message(body: Any) -> str | None:
     if not isinstance(body, dict):
         return None
-
     errors = body.get("errors")
-    if isinstance(errors, list) and errors:
-        first = errors[0]
-        if isinstance(first, dict):
-            message = first.get("message")
-            if isinstance(message, str) and message.strip():
-                # Evita que uma resposta extensa do provedor seja exposta no painel.
-                return " ".join(message.split())[:220]
-
+    if isinstance(errors, list) and errors and isinstance(errors[0], dict):
+        message = errors[0].get("message")
+        if isinstance(message, str) and message.strip():
+            return " ".join(message.split())[:220]
     return None
 
 
 def _upstream_http_error(response: httpx.Response, body: Any) -> HTTPException:
-    """Converte erros da Deriv em mensagens úteis sem expor cabeçalhos/segredos."""
-    upstream_status = response.status_code
+    code = response.status_code
     message = _extract_error_message(body)
-
-    if upstream_status == 401:
-        detail = (
-            "A Deriv não autorizou o pedido. Confira o Token PAT e o App ID da "
-            "aplicação registrada. Não use o ID da conta no campo App ID."
-        )
-    elif upstream_status == 403:
-        detail = (
-            "A Deriv negou o acesso. Confira se o Token PAT tem a permissão "
-            "trade e se pertence à aplicação indicada pelo App ID."
-        )
-    elif upstream_status == 404:
-        detail = "A conta ou o recurso não foi encontrado na Deriv."
-    elif upstream_status == 429:
-        detail = "A Deriv limitou temporariamente as requisições. Aguarde e tente novamente."
-    elif 400 <= upstream_status < 500:
-        detail = message or f"A Deriv recusou os parâmetros (HTTP {upstream_status})."
+    if code == 401:
+        detail = "A Deriv nao autorizou o pedido. Confira o Token PAT e o App ID da aplicacao."
+    elif code == 403:
+        detail = "A Deriv negou o acesso. Confira a permissao trade do Token PAT."
+    elif code == 404:
+        detail = "A conta ou o recurso nao foi encontrado na Deriv."
+    elif code == 429:
+        detail = "A Deriv limitou temporariamente as requisicoes. Aguarde e tente novamente."
+    elif 400 <= code < 500:
+        detail = message or f"A Deriv recusou os parametros (HTTP {code})."
     else:
-        detail = "A API da Deriv apresentou uma falha temporária. Tente novamente mais tarde."
-
-    local_status = upstream_status if 400 <= upstream_status < 500 else status.HTTP_502_BAD_GATEWAY
-    return HTTPException(status_code=local_status, detail=detail)
+        detail = "A API da Deriv apresentou uma falha temporaria."
+    local_code = code if 400 <= code < 500 else status.HTTP_502_BAD_GATEWAY
+    return HTTPException(status_code=local_code, detail=detail)
 
 
 def _parse_json_response(response: httpx.Response) -> Any:
@@ -155,24 +220,15 @@ def _parse_json_response(response: httpx.Response) -> Any:
     except ValueError as exc:
         raise HTTPException(
             status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="A Deriv devolveu uma resposta que não está em formato JSON.",
+            detail="A Deriv devolveu uma resposta que nao esta em JSON.",
         ) from exc
 
 
 def _account_records(body: Any) -> list[dict[str, Any]]:
-    """Normaliza os formatos documentados de resposta de contas.
-
-    A API pode devolver `data` como lista, e certos endpoints de conta
-    devolvem um único objeto em `data`. Também toleramos `accounts`/`items`.
-    """
     if not isinstance(body, dict):
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Formato inesperado na resposta de contas da Deriv.",
-        )
+        raise HTTPException(status_code=502, detail="Formato inesperado na resposta de contas da Deriv.")
 
     data = body.get("data", body)
-
     if isinstance(data, list):
         records = data
     elif isinstance(data, dict):
@@ -182,34 +238,23 @@ def _account_records(body: Any) -> list[dict[str, Any]]:
             records = data["items"]
         elif data.get("account_id") or data.get("id"):
             records = [data]
+        elif isinstance(data.get("data"), list):
+            records = data["data"]
         else:
-            # Alguns envelopes podem colocar os resultados em data.data.
-            nested = data.get("data")
-            if isinstance(nested, list):
-                records = nested
-            else:
-                raise HTTPException(
-                    status_code=status.HTTP_502_BAD_GATEWAY,
-                    detail="A resposta de contas da Deriv não contém uma lista reconhecível.",
-                )
+            raise HTTPException(status_code=502, detail="A resposta de contas da Deriv nao contem uma lista reconhecivel.")
     else:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Formato inesperado na resposta de contas da Deriv.",
-        )
+        raise HTTPException(status_code=502, detail="Formato inesperado na resposta de contas da Deriv.")
 
     return [item for item in records if isinstance(item, dict)]
 
 
 def _is_demo_account(account: dict[str, Any]) -> bool:
-    """Só classifica como demo quando a resposta identifica isso explicitamente."""
     account_type = str(
         account.get("account_type")
         or account.get("type")
         or account.get("accountType")
         or ""
     ).strip().lower()
-
     return (
         account_type == "demo"
         or account.get("is_demo") is True
@@ -221,42 +266,28 @@ def _is_demo_account(account: dict[str, Any]) -> bool:
 def _normalise_demo_accounts(records: list[dict[str, Any]]) -> list[dict[str, str]]:
     demos: list[dict[str, str]] = []
     seen: set[str] = set()
-
     for account in records:
         if not _is_demo_account(account):
             continue
-
         raw_id = account.get("account_id") or account.get("id") or account.get("accountId")
         if raw_id is None:
             continue
-
         account_id = str(raw_id).strip()
         if not ACCOUNT_ID_PATTERN.fullmatch(account_id) or account_id in seen:
             continue
-
         seen.add(account_id)
         currency = account.get("currency") or ""
-        name = (
-            account.get("account_name")
-            or account.get("name")
-            or account.get("label")
-            or "Conta demonstração"
-        )
-
-        demos.append(
-            {
-                "account_id": account_id,
-                "account_type": "demo",
-                "currency": str(currency),
-                "name": str(name),
-            }
-        )
-
+        name = account.get("account_name") or account.get("name") or account.get("label") or "Conta demonstracao"
+        demos.append({
+            "account_id": account_id,
+            "account_type": "demo",
+            "currency": str(currency),
+            "name": str(name),
+        })
     return demos
 
 
 async def _fetch_accounts(token: str, app_id: str) -> list[dict[str, Any]]:
-    """Consulta as contas Options da Deriv usando PAT + App ID."""
     try:
         async with httpx.AsyncClient(
             timeout=HTTP_TIMEOUT,
@@ -268,140 +299,790 @@ async def _fetch_accounts(token: str, app_id: str) -> list[dict[str, Any]]:
                 headers=_headers(token, app_id),
             )
     except httpx.TimeoutException as exc:
-        raise HTTPException(
-            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
-            detail="A Deriv demorou para responder. Tente novamente.",
-        ) from exc
+        raise HTTPException(status_code=504, detail="A Deriv demorou para responder. Tente novamente.") from exc
     except httpx.RequestError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Não foi possível conectar à API da Deriv. Verifique a conexão e tente novamente.",
-        ) from exc
+        raise HTTPException(status_code=502, detail="Nao foi possivel conectar a API da Deriv.") from exc
 
     body = _parse_json_response(response)
     if not response.is_success:
         raise _upstream_http_error(response, body)
-
     return _account_records(body)
 
 
-# ---------------------------------------------------------------------------
-# Rotas do aplicativo
-# ---------------------------------------------------------------------------
+# =============================================================================
+# Rede neural multijanelas - 6 MLPs independentes + ensemble adaptativo
+# =============================================================================
+
+
+def _is_finite_number(value: Any) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(float(value))
+
+
+def _sigmoid(value: float) -> float:
+    if not math.isfinite(value):
+        raise ArithmeticError("Entrada nao finita na funcao sigmoid.")
+    value = max(-30.0, min(30.0, value))
+    return 1.0 / (1.0 + math.exp(-value))
+
+
+def _mean(values: list[float]) -> float:
+    if not values:
+        return 0.0
+    return math.fsum(values) / len(values)
+
+
+def _std(values: list[float], mean_value: float) -> float:
+    if not values:
+        return 0.0
+    variance = math.fsum((x - mean_value) ** 2 for x in values) / len(values)
+    return math.sqrt(max(0.0, variance))
+
+
+def _feature_vector(history: list[int], expected_window: int) -> list[float]:
+    """Extrai 14 caracteristicas limitadas e numericamente estaveis."""
+    if len(history) < expected_window:
+        raise ValueError("Historico insuficiente para esta janela.")
+    data = history[-expected_window:]
+    if any(not isinstance(d, int) or isinstance(d, bool) or not 0 <= d <= 9 for d in data):
+        raise ArithmeticError("Historico contem digito invalido.")
+
+    parity = [1.0 if d % 2 == 0 else -1.0 for d in data]
+    n = len(data)
+    parity_mean = _mean(parity)
+    lag_values = [parity[-k] if n >= k else 0.0 for k in (1, 2, 3, 4)]
+
+    run = 1
+    while run < n and parity[-run - 1] == parity[-1]:
+        run += 1
+    run_signed = (run / min(n, 20)) * parity[-1]
+    run_signed = max(-1.0, min(1.0, run_signed))
+
+    transitions = sum(1 for i in range(1, n) if parity[i] != parity[i - 1])
+    transition_rate = transitions / max(1, n - 1)
+    longest = 1
+    current = 1
+    for i in range(1, n):
+        if parity[i] == parity[i - 1]:
+            current += 1
+            longest = max(longest, current)
+        else:
+            current = 1
+    longest_run = min(1.0, longest / min(n, 20))
+
+    digits = [float(d) for d in data]
+    d_mean = _mean(digits)
+    d_std = _std(digits, d_mean)
+    mean_abs_delta = _mean([abs(digits[i] - digits[i - 1]) / 9.0 for i in range(1, n)])
+
+    counts = [0] * 10
+    for digit in data:
+        counts[digit] += 1
+    probabilities = [c / n for c in counts if c]
+    entropy = -math.fsum(p * math.log(p) for p in probabilities) / math.log(10.0)
+
+    features = [
+        1.0,
+        max(-1.0, min(1.0, parity_mean)),
+        *lag_values,
+        run_signed,
+        max(-1.0, min(1.0, 2.0 * transition_rate - 1.0)),
+        longest_run,
+        max(-1.0, min(1.0, (d_mean - 4.5) / 4.5)),
+        max(0.0, min(1.0, d_std / 4.5)),
+        max(0.0, min(1.0, mean_abs_delta)),
+        max(0.0, min(1.0, entropy)),
+        max(-1.0, min(1.0, (parity[-1] + parity[-2]) / 2.0 if n >= 2 else 0.0)),
+    ]
+    if len(features) != FEATURE_COUNT or not all(math.isfinite(v) for v in features):
+        raise ArithmeticError("Vetor de caracteristicas falhou na validacao matematica.")
+    return features
+
+
+class OnlineMLP:
+    """MLP pequena (14 entradas, 8 neuronios ocultos, 1 saida sigmoide).
+
+    Treinamento online prequential: a predicao e criada antes do tick seguinte;
+    somente quando o resultado real chega e que os pesos sao atualizados.
+    """
+
+    def __init__(self, window: int, seed_text: str) -> None:
+        self.window = window
+        seed = int.from_bytes(hashlib.sha256(seed_text.encode("utf-8")).digest()[:8], "big")
+        rng = random.Random(seed)
+        self.w1 = [[rng.uniform(-0.035, 0.035) for _ in range(FEATURE_COUNT)] for _ in range(HIDDEN_UNITS)]
+        self.b1 = [0.0 for _ in range(HIDDEN_UNITS)]
+        self.w2 = [rng.uniform(-0.035, 0.035) for _ in range(HIDDEN_UNITS)]
+        self.b2 = 0.0
+        self.vw1 = [[0.0 for _ in range(FEATURE_COUNT)] for _ in range(HIDDEN_UNITS)]
+        self.vb1 = [0.0 for _ in range(HIDDEN_UNITS)]
+        self.vw2 = [0.0 for _ in range(HIDDEN_UNITS)]
+        self.vb2 = 0.0
+        self.n = 0
+        self.correct = 0
+        self.rolling: deque[dict[str, float]] = deque(maxlen=ROLLING_SIZE)
+        self.pending: dict[str, Any] | None = None
+
+    def _validate_parameters(self) -> None:
+        if len(self.w1) != HIDDEN_UNITS or any(len(row) != FEATURE_COUNT for row in self.w1):
+            raise ArithmeticError("Dimensoes invalidas na matriz de pesos da rede.")
+        if len(self.b1) != HIDDEN_UNITS or len(self.w2) != HIDDEN_UNITS:
+            raise ArithmeticError("Dimensoes invalidas nos vetores da rede.")
+        numeric_groups: list[Any] = [self.b1, self.w2, self.vb1, self.vw2]
+        for group in numeric_groups:
+            if not all(_is_finite_number(v) for v in group):
+                raise ArithmeticError("Peso ou momento nao finito.")
+        if not _is_finite_number(self.b2) or not _is_finite_number(self.vb2):
+            raise ArithmeticError("Bias nao finito.")
+        for group in (self.w1, self.vw1):
+            for row in group:
+                if not all(_is_finite_number(v) for v in row):
+                    raise ArithmeticError("Matriz contem valor nao finito.")
+        if any(abs(v) > 5.0 for row in self.w1 for v in row) or any(abs(v) > 5.0 for v in self.w2):
+            raise ArithmeticError("Peso neural excedeu o limite de seguranca.")
+
+    def forward(self, features: list[float]) -> tuple[float, list[float]]:
+        self._validate_parameters()
+        if len(features) != FEATURE_COUNT or not all(_is_finite_number(v) for v in features):
+            raise ArithmeticError("Entrada da rede neural invalida.")
+        hidden: list[float] = []
+        for i in range(HIDDEN_UNITS):
+            z = self.b1[i] + math.fsum(self.w1[i][j] * features[j] for j in range(FEATURE_COUNT))
+            hidden.append(math.tanh(max(-12.0, min(12.0, z))))
+        z_out = self.b2 + math.fsum(self.w2[i] * hidden[i] for i in range(HIDDEN_UNITS))
+        probability = _sigmoid(z_out)
+        if not 0.0 <= probability <= 1.0 or not math.isfinite(probability):
+            raise ArithmeticError("Probabilidade de saida fora do intervalo permitido.")
+        return probability, hidden
+
+    def train(self, features: list[float], target: int) -> None:
+        if target not in (0, 1):
+            raise ArithmeticError("Rotulo de treinamento precisa ser 0 ou 1.")
+        probability, hidden = self.forward(features)
+        error = probability - float(target)
+
+        grad_b2 = error
+        grad_w2 = [error * h for h in hidden]
+        grad_b1: list[float] = []
+        grad_w1: list[list[float]] = []
+        for i in range(HIDDEN_UNITS):
+            delta_hidden = error * self.w2[i] * (1.0 - hidden[i] * hidden[i])
+            grad_b1.append(delta_hidden)
+            grad_w1.append([delta_hidden * x for x in features])
+
+        # Gradient clipping global: impede atualizacoes abruptas.
+        grad_values = [grad_b2, *grad_w2, *grad_b1]
+        for row in grad_w1:
+            grad_values.extend(row)
+        norm = math.sqrt(math.fsum(g * g for g in grad_values))
+        if not math.isfinite(norm):
+            raise ArithmeticError("Gradiente nao finito.")
+        clip_scale = min(1.0, 2.0 / max(norm, 1e-12))
+        lr = 0.012
+        momentum = 0.85
+        l2 = 0.0004
+
+        # Momentum SGD com regularizacao L2 e limites defensivos.
+        self.vb2 = momentum * self.vb2 + clip_scale * grad_b2
+        self.b2 = max(-5.0, min(5.0, self.b2 - lr * self.vb2))
+        for i in range(HIDDEN_UNITS):
+            g2 = clip_scale * grad_w2[i] + l2 * self.w2[i]
+            self.vw2[i] = momentum * self.vw2[i] + g2
+            self.w2[i] = max(-5.0, min(5.0, self.w2[i] - lr * self.vw2[i]))
+
+            gb1 = clip_scale * grad_b1[i]
+            self.vb1[i] = momentum * self.vb1[i] + gb1
+            self.b1[i] = max(-5.0, min(5.0, self.b1[i] - lr * self.vb1[i]))
+            for j in range(FEATURE_COUNT):
+                gw = clip_scale * grad_w1[i][j] + l2 * self.w1[i][j]
+                self.vw1[i][j] = momentum * self.vw1[i][j] + gw
+                self.w1[i][j] = max(-5.0, min(5.0, self.w1[i][j] - lr * self.vw1[i][j]))
+
+        self._validate_parameters()
+
+    def record(self, p_even: float, target: int) -> None:
+        hit = int((p_even >= 0.5) == (target == 1))
+        brier = (p_even - float(target)) ** 2
+        if not math.isfinite(brier):
+            raise ArithmeticError("Brier Score nao finito.")
+        self.n += 1
+        self.correct += hit
+        self.rolling.append({"hit": float(hit), "brier": float(brier)})
+
+    def recent_metrics(self) -> dict[str, float | int | None]:
+        values = list(self.rolling)
+        if not values:
+            return {"accuracy": None, "brier": None, "recent_n": 0}
+        return {
+            "accuracy": _mean([v["hit"] for v in values]),
+            "brier": _mean([v["brier"] for v in values]),
+            "recent_n": len(values),
+        }
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "window": self.window,
+            "w1": self.w1, "b1": self.b1, "w2": self.w2, "b2": self.b2,
+            "vw1": self.vw1, "vb1": self.vb1, "vw2": self.vw2, "vb2": self.vb2,
+            "n": self.n, "correct": self.correct,
+            "rolling": list(self.rolling), "pending": self.pending,
+        }
+
+    def load_dict(self, data: dict[str, Any]) -> None:
+        # Validacao integral antes de aceitar um estado carregado do disco.
+        self.w1 = data["w1"]
+        self.b1 = data["b1"]
+        self.w2 = data["w2"]
+        self.b2 = data["b2"]
+        self.vw1 = data.get("vw1", [[0.0] * FEATURE_COUNT for _ in range(HIDDEN_UNITS)])
+        self.vb1 = data.get("vb1", [0.0] * HIDDEN_UNITS)
+        self.vw2 = data.get("vw2", [0.0] * HIDDEN_UNITS)
+        self.vb2 = float(data.get("vb2", 0.0))
+        self.n = max(0, int(data.get("n", 0)))
+        self.correct = max(0, int(data.get("correct", 0)))
+        self.rolling = deque(maxlen=ROLLING_SIZE)
+        for row in data.get("rolling", [])[-ROLLING_SIZE:]:
+            hit = float(row["hit"])
+            brier = float(row["brier"])
+            if not (math.isfinite(hit) and hit in (0.0, 1.0) and math.isfinite(brier) and 0 <= brier <= 1):
+                raise ArithmeticError("Metricas persistidas invalidas.")
+            self.rolling.append({"hit": hit, "brier": brier})
+        self.pending = data.get("pending")
+        self._validate_parameters()
+
+
+class NeuralSession:
+    def __init__(self, client_id: str, symbol: str) -> None:
+        self.client_id = client_id
+        self.symbol = symbol
+        self.history: deque[int] = deque(maxlen=1000)
+        self.models = {
+            window: OnlineMLP(window, f"{client_id}:{symbol}:{window}:v2")
+            for window in WINDOWS
+        }
+        self.last_seq = 0
+        self.ensemble_n = 0
+        self.ensemble_correct = 0
+        self.ensemble_rolling: deque[dict[str, float]] = deque(maxlen=ROLLING_SIZE)
+        self.ensemble_pending: dict[str, Any] | None = None
+        self.tick_gaps = 0
+        self.math_errors = 0
+        self.last_response: dict[str, Any] | None = None
+        self.updated_at = time.time()
+
+    def seed(self, digits: list[int]) -> None:
+        self.history.clear()
+        self.history.extend(digits[-MAX_TICKS_PER_SEED:])
+        # O contexto historico prepara as janelas, mas nao e contado como previsao acertada.
+        for model in self.models.values():
+            model.pending = None
+        self.ensemble_pending = None
+        self.last_seq = 0
+        self.tick_gaps = 0
+        self.last_response = None
+        self.updated_at = time.time()
+
+    def _module_predictions(self) -> list[dict[str, Any]]:
+        history = list(self.history)
+        outputs: list[dict[str, Any]] = []
+        for window in WINDOWS:
+            model = self.models[window]
+            if len(history) < window:
+                outputs.append({
+                    "window": window, "ready": False, "p_even": 0.5,
+                    "p_odd": 0.5, "samples": model.n,
+                    "accuracy": None, "brier": None, "ensemble_weight": 0.0,
+                })
+                model.pending = None
+                continue
+
+            features = _feature_vector(history, window)
+            raw_probability, _ = model.forward(features)
+            # Shrinkage: reduz probabilidades extremas ate haver feedback suficiente.
+            shrink = min(1.0, model.n / float(MIN_EVALUATIONS))
+            p_even = 0.5 + (raw_probability - 0.5) * shrink
+            if not math.isfinite(p_even) or not 0.0 <= p_even <= 1.0:
+                raise ArithmeticError("Probabilidade da janela invalida.")
+            model.pending = {"features": features, "p_even": p_even}
+            metrics = model.recent_metrics()
+            outputs.append({
+                "window": window,
+                "ready": True,
+                "p_even": p_even,
+                "p_odd": 1.0 - p_even,
+                "samples": model.n,
+                "accuracy": metrics["accuracy"],
+                "brier": metrics["brier"],
+                "ensemble_weight": 0.0,
+            })
+        return outputs
+
+    @staticmethod
+    def _ensemble_weights(active: list[dict[str, Any]]) -> list[float]:
+        if not active:
+            return []
+        # Pesos adaptativos baseados no Brier recente, sem tratar janelas correlacionadas
+        # como votos independentes. Todos recebem peso minimo para evitar colapso.
+        scores: list[float] = []
+        for item in active:
+            brier = item.get("brier")
+            recent_n = int(item.get("samples", 0))
+            if brier is None or recent_n < 30:
+                scores.append(0.0)
+            else:
+                scores.append(max(-2.0, min(2.0, (0.25 - float(brier)) * 12.0)))
+        max_score = max(scores)
+        raw = [math.exp(score - max_score) for score in scores]
+        total = math.fsum(raw)
+        if not math.isfinite(total) or total <= 0:
+            raise ArithmeticError("Normalizacao dos pesos do ensemble falhou.")
+        weights = [value / total for value in raw]
+        # Piso de 3% por modulo ativo; renormaliza em seguida.
+        weights = [max(0.03, value) for value in weights]
+        total = math.fsum(weights)
+        return [value / total for value in weights]
+
+    def _predict_ensemble(self, modules: list[dict[str, Any]]) -> dict[str, Any]:
+        active = [item for item in modules if item["ready"]]
+        if not active:
+            return {
+                "p_even": 0.5, "p_odd": 0.5, "confidence": 0.5,
+                "active_windows": 0, "full_ensemble": False,
+                "weights": {},
+            }
+        weights = self._ensemble_weights(active)
+        for item, weight in zip(active, weights):
+            item["ensemble_weight"] = weight
+        p_even = math.fsum(item["p_even"] * weight for item, weight in zip(active, weights))
+        if not math.isfinite(p_even) or not 0.0 <= p_even <= 1.0:
+            raise ArithmeticError("Saida agregada do ensemble invalida.")
+        p_odd = 1.0 - p_even
+        if abs((p_even + p_odd) - 1.0) > 1e-12:
+            raise ArithmeticError("A soma das probabilidades nao e igual a 1.")
+        return {
+            "p_even": p_even,
+            "p_odd": p_odd,
+            "confidence": max(p_even, p_odd),
+            "active_windows": len(active),
+            "full_ensemble": len(active) == len(WINDOWS),
+            "weights": {str(item["window"]): weight for item, weight in zip(active, weights)},
+        }
+
+    def _record_previous_outcome(self, digit: int) -> None:
+        target = 1 if digit % 2 == 0 else 0
+        for model in self.models.values():
+            pending = model.pending
+            if not pending:
+                continue
+            features = pending.get("features")
+            p_even = float(pending.get("p_even"))
+            if not isinstance(features, list) or len(features) != FEATURE_COUNT:
+                raise ArithmeticError("Previsao pendente possui dimensao invalida.")
+            if not all(_is_finite_number(v) for v in features) or not _is_finite_number(p_even):
+                raise ArithmeticError("Previsao pendente contem valor nao finito.")
+            model.record(p_even, target)
+            model.train(features, target)
+            model.pending = None
+
+        if self.ensemble_pending:
+            p_even = float(self.ensemble_pending["p_even"])
+            hit = int((p_even >= 0.5) == (target == 1))
+            brier = (p_even - target) ** 2
+            if not (math.isfinite(p_even) and 0 <= p_even <= 1 and math.isfinite(brier)):
+                raise ArithmeticError("Feedback do ensemble invalido.")
+            self.ensemble_n += 1
+            self.ensemble_correct += hit
+            self.ensemble_rolling.append({"hit": float(hit), "brier": float(brier)})
+            self.ensemble_pending = None
+
+    def process_tick(self, seq: int, digit: int) -> dict[str, Any]:
+        if not 0 <= digit <= 9:
+            raise ValueError("O digito precisa estar entre 0 e 9.")
+        if seq <= self.last_seq:
+            if seq == self.last_seq and self.last_response is not None:
+                duplicate = dict(self.last_response)
+                duplicate["duplicate"] = True
+                return duplicate
+            raise ValueError("Tick fora de ordem. Reenvie o historico para sincronizar o modelo.")
+        if self.last_seq and seq != self.last_seq + 1:
+            self.tick_gaps += abs(seq - self.last_seq - 1)
+            # Sem ticks intermediarios, a sequencia de treino perde integridade.
+            for model in self.models.values():
+                model.pending = None
+            self.ensemble_pending = None
+
+        try:
+            self._record_previous_outcome(digit)
+            self.history.append(digit)
+            modules = self._module_predictions()
+            ensemble = self._predict_ensemble(modules)
+            self.ensemble_pending = {"p_even": ensemble["p_even"]} if ensemble["active_windows"] else None
+            self.last_seq = seq
+            self.updated_at = time.time()
+            rolling = list(self.ensemble_rolling)
+            recent_accuracy = _mean([x["hit"] for x in rolling]) if rolling else None
+            recent_brier = _mean([x["brier"] for x in rolling]) if rolling else None
+            all_models_ready = all(self.models[w].n >= MIN_EVALUATIONS for w in WINDOWS)
+            wilson_lower = _wilson_lower_bound(
+                sum(1 for x in rolling if x["hit"] >= 1.0), len(rolling)
+            ) if rolling else 0.0
+            confidence = float(ensemble["confidence"])
+            math_ok = self._math_guard(modules, ensemble)
+            # Filtro conservador: amostra minima, as seis janelas ativas,
+            # sem lacunas e resultado fora da amostra melhor que a referencia 50/50.
+            eligible = bool(
+                math_ok
+                and self.tick_gaps == 0
+                and ensemble["full_ensemble"]
+                and all_models_ready
+                and self.ensemble_n >= MIN_EVALUATIONS
+                and recent_brier is not None
+                and recent_brier < 0.25
+                and wilson_lower > 0.50
+                and confidence >= 0.55
+            )
+            response = {
+                "ok": True,
+                "symbol": self.symbol,
+                "seq": seq,
+                "digit": digit,
+                "parity": "EVEN" if digit % 2 == 0 else "ODD",
+                "history_size": len(self.history),
+                "forecast_count": self.ensemble_n,
+                "accuracy": (self.ensemble_correct / self.ensemble_n) if self.ensemble_n else None,
+                "recent_accuracy": recent_accuracy,
+                "recent_brier": recent_brier,
+                "wilson_lower_95": wilson_lower,
+                "modules": modules,
+                "ensemble": ensemble,
+                "math_guard": {
+                    "ok": math_ok,
+                    "finite_values": True,
+                    "dimensions": True,
+                    "probability_range": True,
+                    "probabilities_sum_to_one": True,
+                    "gradient_clipping": True,
+                    "tick_gaps": self.tick_gaps,
+                    "errors": self.math_errors,
+                },
+                "ready_for_review": bool(
+                    self.ensemble_n >= MIN_EVALUATIONS and ensemble["full_ensemble"] and math_ok
+                ),
+                "eligible_for_demo_trade": eligible,
+                "trade_block_reason": _trade_block_reason(
+                    math_ok=math_ok,
+                    tick_gaps=self.tick_gaps,
+                    full_ensemble=bool(ensemble["full_ensemble"]),
+                    all_models_ready=all_models_ready,
+                    ensemble_n=self.ensemble_n,
+                    recent_brier=recent_brier,
+                    wilson_lower=wilson_lower,
+                    confidence=confidence,
+                ),
+                "duplicate": False,
+            }
+            self.last_response = response
+            return response
+        except (ArithmeticError, OverflowError, ValueError):
+            self.math_errors += 1
+            # Falha matematica sempre bloqueia recomendacao; nao tenta inventar sinal.
+            self.ensemble_pending = None
+            for model in self.models.values():
+                model.pending = None
+            raise
+
+    def _math_guard(self, modules: list[dict[str, Any]], ensemble: dict[str, Any]) -> bool:
+        try:
+            if not all(_is_finite_number(ensemble.get(k)) for k in ("p_even", "p_odd", "confidence")):
+                return False
+            if not (0.0 <= ensemble["p_even"] <= 1.0 and 0.0 <= ensemble["p_odd"] <= 1.0):
+                return False
+            if abs(ensemble["p_even"] + ensemble["p_odd"] - 1.0) > 1e-12:
+                return False
+            for item in modules:
+                if item["ready"]:
+                    if not all(_is_finite_number(item.get(k)) for k in ("p_even", "p_odd", "ensemble_weight")):
+                        return False
+                    if abs(item["p_even"] + item["p_odd"] - 1.0) > 1e-12:
+                        return False
+            for model in self.models.values():
+                model._validate_parameters()
+            return True
+        except Exception:
+            return False
+
+    def state_dict(self) -> dict[str, Any]:
+        return {
+            "client_id": self.client_id,
+            "symbol": self.symbol,
+            "history": list(self.history),
+            "models": {str(w): self.models[w].to_dict() for w in WINDOWS},
+            "last_seq": self.last_seq,
+            "ensemble_n": self.ensemble_n,
+            "ensemble_correct": self.ensemble_correct,
+            "ensemble_rolling": list(self.ensemble_rolling),
+            "ensemble_pending": self.ensemble_pending,
+            "tick_gaps": self.tick_gaps,
+            "math_errors": self.math_errors,
+            "last_response": self.last_response,
+            "updated_at": self.updated_at,
+        }
+
+    @classmethod
+    def from_state_dict(cls, data: dict[str, Any]) -> "NeuralSession":
+        session = cls(str(data["client_id"]), str(data["symbol"]))
+        history = data.get("history", [])
+        if not isinstance(history, list) or any(not isinstance(x, int) or isinstance(x, bool) or not 0 <= x <= 9 for x in history):
+            raise ArithmeticError("Historico persistido invalido.")
+        session.history.extend(history[-MAX_TICKS_PER_SEED:])
+        for window in WINDOWS:
+            saved = data.get("models", {}).get(str(window))
+            if not isinstance(saved, dict):
+                raise ArithmeticError("Modelo persistido incompleto.")
+            session.models[window].load_dict(saved)
+        session.last_seq = max(0, int(data.get("last_seq", 0)))
+        session.ensemble_n = max(0, int(data.get("ensemble_n", 0)))
+        session.ensemble_correct = max(0, int(data.get("ensemble_correct", 0)))
+        session.ensemble_rolling = deque(maxlen=ROLLING_SIZE)
+        for row in data.get("ensemble_rolling", [])[-ROLLING_SIZE:]:
+            hit = float(row["hit"])
+            brier = float(row["brier"])
+            if hit not in (0.0, 1.0) or not math.isfinite(brier) or not 0 <= brier <= 1:
+                raise ArithmeticError("Metricas do ensemble persistidas invalidas.")
+            session.ensemble_rolling.append({"hit": hit, "brier": brier})
+        session.ensemble_pending = data.get("ensemble_pending")
+        session.tick_gaps = max(0, int(data.get("tick_gaps", 0)))
+        session.math_errors = max(0, int(data.get("math_errors", 0)))
+        session.last_response = data.get("last_response")
+        session.updated_at = float(data.get("updated_at", time.time()))
+        return session
+
+
+def _wilson_lower_bound(successes: int, total: int, z: float = 1.96) -> float:
+    if total <= 0:
+        return 0.0
+    if successes < 0 or successes > total:
+        raise ArithmeticError("Contagem invalida no intervalo de Wilson.")
+    p = successes / total
+    z2 = z * z
+    denominator = 1.0 + z2 / total
+    centre = p + z2 / (2.0 * total)
+    margin = z * math.sqrt((p * (1.0 - p) / total) + (z2 / (4.0 * total * total)))
+    result = (centre - margin) / denominator
+    if not math.isfinite(result):
+        raise ArithmeticError("Limite de Wilson nao finito.")
+    return max(0.0, min(1.0, result))
+
+
+def _trade_block_reason(
+    *, math_ok: bool, tick_gaps: int, full_ensemble: bool,
+    all_models_ready: bool, ensemble_n: int,
+    recent_brier: float | None, wilson_lower: float, confidence: float,
+) -> str:
+    if not math_ok:
+        return "Validador matematico bloqueou o sinal."
+    if tick_gaps:
+        return "Existem ticks ausentes; sincronize novamente o historico."
+    if not full_ensemble:
+        return "A janela de 1000 ticks ainda nao esta preenchida."
+    if not all_models_ready or ensemble_n < MIN_EVALUATIONS:
+        return f"Aguardando pelo menos {MIN_EVALUATIONS} previsoes futuras avaliadas."
+    if recent_brier is None or recent_brier >= 0.25:
+        return "O erro Brier recente ainda nao demonstra melhora sobre a referencia aleatoria."
+    if wilson_lower <= 0.50:
+        return "A taxa de acerto ainda nao demonstra vantagem estatistica com 95% de confianca."
+    if confidence < 0.55:
+        return "Confianca estimada abaixo de 55%."
+    return "Aprovado pelo filtro neural; ainda verificar payout e risco no painel."
+
+
+# =============================================================================
+# Gerenciador de sessoes, persistencia e bloqueio matematico
+# =============================================================================
+
+
+class NeuralRegistry:
+    def __init__(self) -> None:
+        self.sessions: dict[tuple[str, str], NeuralSession] = {}
+        self.lock = threading.RLock()
+        self.ticks_since_save = 0
+        self._load()
+
+    def _load(self) -> None:
+        try:
+            if not STATE_FILE.is_file():
+                return
+            raw = json.loads(STATE_FILE.read_text(encoding="utf-8"))
+            saved = raw.get("sessions", []) if isinstance(raw, dict) else []
+            for item in saved:
+                try:
+                    session = NeuralSession.from_state_dict(item)
+                    self.sessions[(session.client_id, session.symbol)] = session
+                except Exception:
+                    # Estado corrompido e descartado; nunca usar pesos nao validados.
+                    continue
+            if len(self.sessions) > MAX_CLIENTS * len(SYMBOLS):
+                self.sessions = dict(list(self.sessions.items())[-MAX_CLIENTS * len(SYMBOLS):])
+        except Exception:
+            # Falha ao ler estado nao impede a inicializacao do servidor.
+            self.sessions = {}
+
+    def _save(self) -> None:
+        try:
+            STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
+            payload = {"version": 2, "sessions": [s.state_dict() for s in self.sessions.values()]}
+            temp = STATE_FILE.with_suffix(STATE_FILE.suffix + ".tmp")
+            temp.write_text(json.dumps(payload, separators=(",", ":"), allow_nan=False), encoding="utf-8")
+            temp.replace(STATE_FILE)
+        except Exception:
+            # A API continua operando em memoria; o painel pode informar que o estado e temporario.
+            return
+
+    def get(self, client_id: str, symbol: str) -> NeuralSession:
+        key = (client_id, symbol)
+        with self.lock:
+            if key not in self.sessions:
+                client_keys = {k[0] for k in self.sessions}
+                if client_id not in client_keys and len(client_keys) >= MAX_CLIENTS:
+                    raise HTTPException(status_code=429, detail="Limite de sessoes neurais atingido.")
+                self.sessions[key] = NeuralSession(client_id, symbol)
+            session = self.sessions[key]
+            session.updated_at = time.time()
+            return session
+
+    def save_if_needed(self, force: bool = False) -> None:
+        with self.lock:
+            self.ticks_since_save += 1
+            if force or self.ticks_since_save >= 10:
+                self._save()
+                self.ticks_since_save = 0
+
+    def snapshot(self, client_id: str, symbol: str) -> dict[str, Any]:
+        with self.lock:
+            session = self.get(client_id, symbol)
+            modules = []
+            for window in WINDOWS:
+                model = session.models[window]
+                metrics = model.recent_metrics()
+                modules.append({
+                    "window": window,
+                    "history_ready": len(session.history) >= window,
+                    "samples": model.n,
+                    "accuracy": (model.correct / model.n) if model.n else None,
+                    "recent_accuracy": metrics["accuracy"],
+                    "recent_brier": metrics["brier"],
+                })
+            recent = list(session.ensemble_rolling)
+            return {
+                "ok": True,
+                "symbol": symbol,
+                "history_size": len(session.history),
+                "forecast_count": session.ensemble_n,
+                "accuracy": session.ensemble_correct / session.ensemble_n if session.ensemble_n else None,
+                "recent_accuracy": _mean([x["hit"] for x in recent]) if recent else None,
+                "recent_brier": _mean([x["brier"] for x in recent]) if recent else None,
+                "tick_gaps": session.tick_gaps,
+                "math_errors": session.math_errors,
+                "modules": modules,
+                "last_prediction": session.last_response,
+            }
+
+    def reset(self, client_id: str, symbol: str, reset_weights: bool) -> None:
+        with self.lock:
+            key = (client_id, symbol)
+            if key not in self.sessions:
+                return
+            old = self.sessions[key]
+            if reset_weights:
+                self.sessions[key] = NeuralSession(client_id, symbol)
+            else:
+                old.seed([])
+            self._save()
+
+
+NEURAL = NeuralRegistry()
+
+
+# =============================================================================
+# Rotas HTTP
+# =============================================================================
+
 
 @app.get("/", include_in_schema=False)
 async def home() -> FileResponse:
     index_file = STATIC_DIR / "index.html"
     if not index_file.is_file():
-        raise HTTPException(
-            status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
-            detail="O arquivo static/index.html não foi encontrado na publicação.",
-        )
-    return FileResponse(index_file, headers={"Cache-Control": "no-cache"})
+        raise HTTPException(status_code=503, detail="static/index.html nao encontrado na publicacao.")
+    return FileResponse(index_file, headers={"Cache-Control": "no-cache, no-store, must-revalidate"})
 
 
 @app.get("/sw.js", include_in_schema=False)
 async def service_worker() -> FileResponse:
     worker_file = STATIC_DIR / "sw.js"
     if not worker_file.is_file():
-        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Service worker não encontrado.")
+        raise HTTPException(status_code=404, detail="Service worker nao encontrado.")
     return FileResponse(
         worker_file,
         media_type="application/javascript",
-        headers={
-            "Service-Worker-Allowed": "/",
-            "Cache-Control": "no-cache",
-        },
+        headers={"Service-Worker-Allowed": "/", "Cache-Control": "no-cache"},
     )
 
 
 @app.get("/api/health")
 async def health() -> JSONResponse:
     return JSONResponse(
-        content={"status": "ok", "app": "Deriv Even/Odd AI", "mode": "demo-only"},
+        content={
+            "status": "ok",
+            "app": "Deriv Even/Odd AI",
+            "mode": "demo-only",
+            "neural_engine": "multi-window-online-mlp-v2",
+            "windows": list(WINDOWS),
+            "minimum_evaluations": MIN_EVALUATIONS,
+        },
         headers={"Cache-Control": "no-store"},
     )
 
 
 @app.post("/api/accounts")
 async def get_demo_accounts(credentials: Credentials) -> JSONResponse:
-    """Retorna somente contas identificadas explicitamente pela Deriv como demo."""
     records = await _fetch_accounts(credentials.token, credentials.app_id)
     demos = _normalise_demo_accounts(records)
-
-    return JSONResponse(
-        content={"accounts": demos},
-        headers={"Cache-Control": "no-store"},
-    )
+    return JSONResponse(content={"accounts": demos}, headers={"Cache-Control": "no-store"})
 
 
 @app.post("/api/otp")
 async def create_demo_otp(payload: OTPRequest) -> JSONResponse:
-    """Emite OTP somente depois de confirmar que a conta pertence ao grupo demo.
-
-    Além do filtro do endpoint /api/accounts, fazemos a verificação novamente
-    aqui. Assim, uma chamada manual ao endpoint não consegue pedir OTP para uma
-    conta real e receber uma URL de negociação real.
-    """
+    # Revalida a conta no proprio endpoint de OTP; nao confia apenas no filtro da interface.
     records = await _fetch_accounts(payload.token, payload.app_id)
     demos = _normalise_demo_accounts(records)
-    selected_account = payload.account_id
+    if not any(item["account_id"] == payload.account_id for item in demos):
+        raise HTTPException(status_code=403, detail="Conta nao autorizada: somente contas DEMO explicitamente identificadas.")
 
-    if not any(item["account_id"] == selected_account for item in demos):
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=(
-                "Conta não autorizada: este bot só permite contas que a Deriv "
-                "identifique explicitamente como DEMO."
-            ),
-        )
-
-    # O ID é validado por regex antes de ser colocado no caminho da URL.
-    encoded_account_id = quote(selected_account, safe="")
-    endpoint = f"{API_BASE}/trading/v1/options/accounts/{encoded_account_id}/otp"
-
+    endpoint = f"{API_BASE}/trading/v1/options/accounts/{quote(payload.account_id, safe='')}/otp"
     try:
         async with httpx.AsyncClient(
             timeout=HTTP_TIMEOUT,
             follow_redirects=False,
             trust_env=True,
         ) as client:
-            response = await client.post(
-                endpoint,
-                headers=_headers(payload.token, payload.app_id),
-            )
+            response = await client.post(endpoint, headers=_headers(payload.token, payload.app_id))
     except httpx.TimeoutException as exc:
-        raise HTTPException(
-            status_code=status.HTTP_504_GATEWAY_TIMEOUT,
-            detail="A Deriv demorou para gerar a conexão demo. Tente novamente.",
-        ) from exc
+        raise HTTPException(status_code=504, detail="A Deriv demorou para gerar a conexao demo.") from exc
     except httpx.RequestError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="Não foi possível solicitar a conexão demo à Deriv.",
-        ) from exc
+        raise HTTPException(status_code=502, detail="Nao foi possivel solicitar a conexao demo a Deriv.") from exc
 
     body = _parse_json_response(response)
     if not response.is_success:
         raise _upstream_http_error(response, body)
-
     data = body.get("data") if isinstance(body, dict) else None
     ws_url = data.get("url") if isinstance(data, dict) else None
     if not isinstance(ws_url, str) or not ws_url:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="A Deriv não devolveu uma URL WebSocket válida para a conta demo.",
-        )
+        raise HTTPException(status_code=502, detail="A Deriv nao devolveu uma URL WebSocket valida.")
 
-    # Verificação estrita: nunca entregar URL real, host alternativo ou OTP vazio.
     try:
         parsed = urlsplit(ws_url)
         query = parse_qs(parsed.query, keep_blank_values=True)
     except ValueError as exc:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="A Deriv devolveu uma URL WebSocket malformada.",
-        ) from exc
+        raise HTTPException(status_code=502, detail="URL WebSocket malformada recebida da Deriv.") from exc
 
     otp_values = query.get("otp", [])
     is_demo_url = (
@@ -415,18 +1096,71 @@ async def create_demo_otp(payload: OTPRequest) -> JSONResponse:
         and not parsed.password
         and not parsed.fragment
     )
-
     if not is_demo_url:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail=(
-                "Conexão bloqueada: a Deriv não retornou um endereço exclusivo "
-                "de conta demo. Nenhuma URL foi entregue ao navegador."
-            ),
-        )
-
-    # O OTP é de uso único e expira rapidamente. Não armazenar nem registrar.
+        raise HTTPException(status_code=403, detail="Conexao bloqueada: a Deriv nao retornou URL exclusiva de DEMO.")
     return JSONResponse(
         content={"url": ws_url, "mode": "demo"},
         headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
     )
+
+
+@app.post("/api/neural/seed")
+async def neural_seed(payload: NeuralSeedRequest) -> JSONResponse:
+    """Carrega ate 1000 digitos historicos como contexto, sem treina-los retrospectivamente."""
+    with NEURAL.lock:
+        session = NEURAL.get(payload.client_id, payload.symbol)
+        session.seed(payload.digits)
+        result = {
+            "ok": True,
+            "symbol": payload.symbol,
+            "history_size": len(session.history),
+            "windows": [
+                {"window": w, "history_ready": len(session.history) >= w, "samples": session.models[w].n}
+                for w in WINDOWS
+            ],
+            "message": "Historico carregado como contexto. O aprendizado avaliavel comeca nos proximos ticks.",
+        }
+        NEURAL.save_if_needed(force=True)
+        return JSONResponse(content=result, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/neural/tick")
+async def neural_tick(payload: NeuralTickRequest) -> JSONResponse:
+    """Recebe um novo digito em ordem e devolve previsao multijanelas para o proximo tick."""
+    with NEURAL.lock:
+        session = NEURAL.get(payload.client_id, payload.symbol)
+        try:
+            result = session.process_tick(payload.seq, payload.digit)
+        except ValueError as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        except (ArithmeticError, OverflowError) as exc:
+            NEURAL.save_if_needed(force=True)
+            raise HTTPException(
+                status_code=503,
+                detail="Neural Math Guardian bloqueou o calculo. Nenhum sinal de operacao foi autorizado.",
+            ) from exc
+        NEURAL.save_if_needed()
+        return JSONResponse(content=result, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/neural/state")
+async def neural_state(payload: NeuralStateRequest) -> JSONResponse:
+    with NEURAL.lock:
+        result = NEURAL.snapshot(payload.client_id, payload.symbol)
+        return JSONResponse(content=result, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/neural/reset")
+async def neural_reset(payload: NeuralResetRequest) -> JSONResponse:
+    with NEURAL.lock:
+        NEURAL.reset(payload.client_id, payload.symbol, payload.reset_weights)
+        NEURAL.save_if_needed(force=True)
+        return JSONResponse(
+            content={"ok": True, "message": "Estado neural reiniciado conforme solicitado."},
+            headers={"Cache-Control": "no-store"},
+        )
+
+
+@app.on_event("shutdown")
+def save_neural_state_on_shutdown() -> None:
+    NEURAL.save_if_needed(force=True)
