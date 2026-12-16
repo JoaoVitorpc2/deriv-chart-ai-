@@ -27,8 +27,10 @@ import math
 import os
 import random
 import re
+import sqlite3
 import threading
 import time
+import uuid
 from collections import deque
 from pathlib import Path
 from typing import Any
@@ -64,8 +66,14 @@ CLIENT_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{8,80}$")
 HTTP_TIMEOUT = httpx.Timeout(20.0, connect=8.0)
 
 STATE_FILE = Path(
-    os.getenv("NEURAL_STATE_PATH", "/tmp/deriv_evenodd_neural_state.json")
+    os.getenv("NEURAL_STATE_PATH", "/var/data/deriv_evenodd_neural_state.json")
 )
+FALLBACK_STATE_FILE = Path("/tmp/deriv_evenodd_neural_state.json")
+PREDICTION_DB_FILE = Path(
+    os.getenv("NEURAL_DB_PATH", "/var/data/deriv_evenodd_predictions.sqlite3")
+)
+FALLBACK_PREDICTION_DB_FILE = Path("/tmp/deriv_evenodd_predictions.sqlite3")
+MAX_FORECAST_PAGE = 100
 
 if not STATIC_DIR.is_dir():
     raise RuntimeError(
@@ -169,6 +177,14 @@ class NeuralStateRequest(NeuralBase):
 
 class NeuralResetRequest(NeuralBase):
     reset_weights: bool = False
+
+
+class NeuralSettingsRequest(NeuralBase):
+    require_brier_improvement: bool = True
+
+
+class NeuralForecastRequest(NeuralBase):
+    limit: int = Field(default=25, ge=1, le=MAX_FORECAST_PAGE)
 
 
 # =============================================================================
@@ -567,19 +583,36 @@ class NeuralSession:
         self.tick_gaps = 0
         self.math_errors = 0
         self.last_response: dict[str, Any] | None = None
+        self.require_brier_improvement = True
+        self.brier_policy_initialized = False
+        self.resync_count = 0
         self.updated_at = time.time()
 
-    def seed(self, digits: list[int]) -> None:
+    def seed(self, digits: list[int]) -> dict[str, Any]:
+        """Atualiza o contexto de mercado sem apagar pesos, métricas ou previsões salvas.
+
+        Uma previsão que ficou pendente enquanto o navegador estava desconectado é
+        marcada como interrompida pelo Registry antes de limpar o estado pendente.
+        """
+        had_previous_state = bool(self.ensemble_n or any(m.n for m in self.models.values()) or self.last_response)
+        interrupted_forecast_id = None
+        if self.ensemble_pending:
+            interrupted_forecast_id = self.ensemble_pending.get("forecast_id")
         self.history.clear()
         self.history.extend(digits[-MAX_TICKS_PER_SEED:])
-        # O contexto historico prepara as janelas, mas nao e contado como previsao acertada.
         for model in self.models.values():
             model.pending = None
         self.ensemble_pending = None
+        # A sequência do fluxo do navegador começa novamente em 1 após o seed.
         self.last_seq = 0
+        # O novo histórico completo restabelece uma fronteira sincronizada.
         self.tick_gaps = 0
-        self.last_response = None
+        self.resync_count += 1
         self.updated_at = time.time()
+        return {
+            "resumed": had_previous_state,
+            "interrupted_forecast_id": interrupted_forecast_id,
+        }
 
     def _module_predictions(self) -> list[dict[str, Any]]:
         history = list(self.history)
@@ -667,8 +700,9 @@ class NeuralSession:
             "weights": {str(item["window"]): weight for item, weight in zip(active, weights)},
         }
 
-    def _record_previous_outcome(self, digit: int) -> None:
+    def _record_previous_outcome(self, digit: int) -> dict[str, Any] | None:
         target = 1 if digit % 2 == 0 else 0
+        resolved_forecast: dict[str, Any] | None = None
         for model in self.models.values():
             pending = model.pending
             if not pending:
@@ -692,7 +726,17 @@ class NeuralSession:
             self.ensemble_n += 1
             self.ensemble_correct += hit
             self.ensemble_rolling.append({"hit": float(hit), "brier": float(brier)})
+            resolved_forecast = {
+                **self.ensemble_pending,
+                "actual_digit": int(digit),
+                "actual_parity": "EVEN" if target == 1 else "ODD",
+                "hit": bool(hit),
+                "brier": float(brier),
+                "resolved_at": time.time(),
+                "status": "EVALUATED",
+            }
             self.ensemble_pending = None
+        return resolved_forecast
 
     def process_tick(self, seq: int, digit: int) -> dict[str, Any]:
         if not 0 <= digit <= 9:
@@ -711,11 +755,45 @@ class NeuralSession:
             self.ensemble_pending = None
 
         try:
-            self._record_previous_outcome(digit)
+            resolved_forecast = self._record_previous_outcome(digit)
             self.history.append(digit)
             modules = self._module_predictions()
             ensemble = self._predict_ensemble(modules)
-            self.ensemble_pending = {"p_even": ensemble["p_even"]} if ensemble["active_windows"] else None
+            now = time.time()
+            new_forecast: dict[str, Any] | None = None
+            if ensemble["active_windows"]:
+                forecast_id = uuid.uuid4().hex
+                module_snapshot = [
+                    {
+                        "window": int(item["window"]),
+                        "p_even": float(item["p_even"]),
+                        "p_odd": float(item["p_odd"]),
+                        "ensemble_weight": float(item.get("ensemble_weight", 0.0)),
+                    }
+                    for item in modules if item["ready"]
+                ]
+                new_forecast = {
+                    "forecast_id": forecast_id,
+                    "seq": int(seq),
+                    "created_at": now,
+                    "p_even": float(ensemble["p_even"]),
+                    "p_odd": float(ensemble["p_odd"]),
+                    "prediction": "EVEN" if ensemble["p_even"] >= 0.5 else "ODD",
+                    "modules": module_snapshot,
+                    "status": "PENDING",
+                    "actual_digit": None,
+                    "actual_parity": None,
+                    "hit": None,
+                    "brier": None,
+                    "resolved_at": None,
+                }
+                self.ensemble_pending = {
+                    "forecast_id": forecast_id,
+                    "seq": int(seq),
+                    "p_even": float(ensemble["p_even"]),
+                }
+            else:
+                self.ensemble_pending = None
             self.last_seq = seq
             self.updated_at = time.time()
             rolling = list(self.ensemble_rolling)
@@ -729,14 +807,17 @@ class NeuralSession:
             math_ok = self._math_guard(modules, ensemble)
             # Filtro conservador: amostra minima, as seis janelas ativas,
             # sem lacunas e resultado fora da amostra melhor que a referencia 50/50.
+            brier_pass = (
+                not self.require_brier_improvement
+                or (recent_brier is not None and recent_brier < 0.25)
+            )
             eligible = bool(
                 math_ok
                 and self.tick_gaps == 0
                 and ensemble["full_ensemble"]
                 and all_models_ready
                 and self.ensemble_n >= MIN_EVALUATIONS
-                and recent_brier is not None
-                and recent_brier < 0.25
+                and brier_pass
                 and wilson_lower > 0.50
                 and confidence >= 0.55
             )
@@ -754,6 +835,8 @@ class NeuralSession:
                 "recent_brier_n": len(rolling),
                 "brier_reference": 0.25,
                 "brier_delta": (recent_brier - 0.25) if recent_brier is not None else None,
+                "require_brier_improvement": self.require_brier_improvement,
+                "brier_filter_passed": brier_pass,
                 "wilson_lower_95": wilson_lower,
                 "modules": modules,
                 "ensemble": ensemble,
@@ -780,7 +863,10 @@ class NeuralSession:
                     recent_brier=recent_brier,
                     wilson_lower=wilson_lower,
                     confidence=confidence,
+                    require_brier_improvement=self.require_brier_improvement,
                 ),
+                "new_forecast": new_forecast,
+                "resolved_forecast": resolved_forecast,
                 "duplicate": False,
             }
             self.last_response = response
@@ -826,6 +912,9 @@ class NeuralSession:
             "ensemble_pending": self.ensemble_pending,
             "tick_gaps": self.tick_gaps,
             "math_errors": self.math_errors,
+            "require_brier_improvement": self.require_brier_improvement,
+            "brier_policy_initialized": self.brier_policy_initialized,
+            "resync_count": self.resync_count,
             "last_response": self.last_response,
             "updated_at": self.updated_at,
         }
@@ -855,6 +944,9 @@ class NeuralSession:
         session.ensemble_pending = data.get("ensemble_pending")
         session.tick_gaps = max(0, int(data.get("tick_gaps", 0)))
         session.math_errors = max(0, int(data.get("math_errors", 0)))
+        session.require_brier_improvement = bool(data.get("require_brier_improvement", True))
+        session.brier_policy_initialized = bool(data.get("brier_policy_initialized", False))
+        session.resync_count = max(0, int(data.get("resync_count", 0)))
         session.last_response = data.get("last_response")
         session.updated_at = float(data.get("updated_at", time.time()))
         return session
@@ -880,6 +972,7 @@ def _trade_block_reason(
     *, math_ok: bool, tick_gaps: int, full_ensemble: bool,
     all_models_ready: bool, ensemble_n: int,
     recent_brier: float | None, wilson_lower: float, confidence: float,
+    require_brier_improvement: bool,
 ) -> str:
     if not math_ok:
         return "Validador matematico bloqueou o sinal."
@@ -889,8 +982,8 @@ def _trade_block_reason(
         return "A janela de 1000 ticks ainda nao esta preenchida."
     if not all_models_ready or ensemble_n < MIN_EVALUATIONS:
         return f"Aguardando pelo menos {MIN_EVALUATIONS} previsoes futuras avaliadas."
-    if recent_brier is None or recent_brier >= 0.25:
-        return "O erro Brier recente ainda nao demonstra melhora sobre a referencia aleatoria."
+    if require_brier_improvement and (recent_brier is None or recent_brier >= 0.25):
+        return "Filtro Brier ativo: erro recente nao esta abaixo de 0,25000. Desative essa opcao para dispensar somente este filtro."
     if wilson_lower <= 0.50:
         return "A taxa de acerto ainda nao demonstra vantagem estatistica com 95% de confianca."
     if confidence < 0.55:
@@ -908,37 +1001,215 @@ class NeuralRegistry:
         self.sessions: dict[tuple[str, str], NeuralSession] = {}
         self.lock = threading.RLock()
         self.ticks_since_save = 0
+        self.state_path = STATE_FILE
+        self.model_state_saved = False
+        self.model_state_error: str | None = None
+        self.db_path = PREDICTION_DB_FILE
+        self.prediction_db_saved = False
+        self.prediction_db_error: str | None = None
+        self.db = self._open_prediction_db()
         self._load()
 
+    def _open_prediction_db(self) -> sqlite3.Connection | None:
+        candidates = [PREDICTION_DB_FILE, FALLBACK_PREDICTION_DB_FILE]
+        for candidate in candidates:
+            try:
+                candidate.parent.mkdir(parents=True, exist_ok=True)
+                connection = sqlite3.connect(str(candidate), timeout=15.0, check_same_thread=False)
+                connection.execute("PRAGMA journal_mode=WAL")
+                connection.execute("PRAGMA synchronous=FULL")
+                connection.execute("""
+                    CREATE TABLE IF NOT EXISTS forecasts (
+                        forecast_id TEXT PRIMARY KEY,
+                        client_id TEXT NOT NULL,
+                        symbol TEXT NOT NULL,
+                        seq INTEGER NOT NULL,
+                        created_at REAL NOT NULL,
+                        p_even REAL NOT NULL,
+                        p_odd REAL NOT NULL,
+                        prediction TEXT NOT NULL,
+                        modules_json TEXT NOT NULL,
+                        status TEXT NOT NULL DEFAULT 'PENDING',
+                        actual_digit INTEGER,
+                        actual_parity TEXT,
+                        hit INTEGER,
+                        brier REAL,
+                        resolved_at REAL
+                    )
+                """)
+                connection.execute(
+                    "CREATE INDEX IF NOT EXISTS idx_forecasts_client_symbol_time "
+                    "ON forecasts(client_id, symbol, created_at DESC)"
+                )
+                connection.commit()
+                self.db_path = candidate
+                self.prediction_db_saved = True  # banco criado e pronto para registrar previsoes
+                self.prediction_db_error = None
+                return connection
+            except Exception as exc:
+                self.prediction_db_error = str(exc)[:240]
+                try:
+                    connection.close()  # type: ignore[possibly-undefined]
+                except Exception:
+                    pass
+        return None
+
+    def persistence_status(self) -> dict[str, Any]:
+        # O caminho /var/data so e considerado duravel quando o Render Disk esta
+        # realmente montado; criar uma pasta comum nesse caminho nao e suficiente.
+        disk_mounted = os.path.ismount("/var/data") or os.getenv("NEURAL_PERSISTENT_STORAGE", "0").strip() == "1"
+        durable_path = str(self.state_path).startswith("/var/data") and str(self.db_path).startswith("/var/data")
+        durable = bool(disk_mounted and durable_path and self.model_state_saved and self.prediction_db_saved)
+        return {
+            "model_state_saved": self.model_state_saved,
+            "prediction_history_saved": self.prediction_db_saved,
+            "durable_across_redeploys": durable,
+            "needs_render_disk": not durable,
+            "message": (
+                "Previsoes e estado neural salvos no armazenamento persistente configurado."
+                if durable else
+                "Salvamento automatico ativo, mas a preservacao apos reinicializacao/deploy exige Render Disk em /var/data e NEURAL_PERSISTENT_STORAGE=1."
+            ),
+        }
+
     def _load(self) -> None:
-        try:
-            if not STATE_FILE.is_file():
-                return
-            raw = json.loads(STATE_FILE.read_text(encoding="utf-8"))
-            saved = raw.get("sessions", []) if isinstance(raw, dict) else []
+        candidates = [STATE_FILE, FALLBACK_STATE_FILE]
+        raw: Any = None
+        loaded_path: Path | None = None
+        for candidate in candidates:
+            try:
+                if candidate.is_file():
+                    raw = json.loads(candidate.read_text(encoding="utf-8"))
+                    loaded_path = candidate
+                    break
+            except Exception:
+                continue
+        if not isinstance(raw, dict):
+            return
+        saved = raw.get("sessions", [])
+        if isinstance(saved, list):
             for item in saved:
                 try:
                     session = NeuralSession.from_state_dict(item)
                     self.sessions[(session.client_id, session.symbol)] = session
                 except Exception:
-                    # Estado corrompido e descartado; nunca usar pesos nao validados.
                     continue
-            if len(self.sessions) > MAX_CLIENTS * len(SYMBOLS):
-                self.sessions = dict(list(self.sessions.items())[-MAX_CLIENTS * len(SYMBOLS):])
-        except Exception:
-            # Falha ao ler estado nao impede a inicializacao do servidor.
-            self.sessions = {}
+        if loaded_path:
+            self.state_path = loaded_path
+            self.model_state_saved = True
+        if len(self.sessions) > MAX_CLIENTS * len(SYMBOLS):
+            self.sessions = dict(list(self.sessions.items())[-MAX_CLIENTS * len(SYMBOLS):])
 
-    def _save(self) -> None:
+    def _save(self) -> bool:
+        payload = {"version": 3, "sessions": [s.state_dict() for s in self.sessions.values()]}
+        candidates = [STATE_FILE, FALLBACK_STATE_FILE]
+        last_error: Exception | None = None
+        for candidate in candidates:
+            try:
+                candidate.parent.mkdir(parents=True, exist_ok=True)
+                temp = candidate.with_suffix(candidate.suffix + ".tmp")
+                temp.write_text(json.dumps(payload, separators=(",", ":"), allow_nan=False), encoding="utf-8")
+                temp.replace(candidate)
+                self.state_path = candidate
+                self.model_state_saved = True
+                self.model_state_error = None
+                return True
+            except Exception as exc:
+                last_error = exc
+        self.model_state_saved = False
+        self.model_state_error = str(last_error)[:240] if last_error else "Falha desconhecida ao salvar estado neural."
+        return False
+
+    def _write_prediction_events(
+        self,
+        client_id: str,
+        symbol: str,
+        resolved: dict[str, Any] | None,
+        created: dict[str, Any] | None,
+        interrupted_id: str | None = None,
+    ) -> bool:
+        if self.db is None:
+            self.prediction_db_saved = False
+            return False
         try:
-            STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
-            payload = {"version": 2, "sessions": [s.state_dict() for s in self.sessions.values()]}
-            temp = STATE_FILE.with_suffix(STATE_FILE.suffix + ".tmp")
-            temp.write_text(json.dumps(payload, separators=(",", ":"), allow_nan=False), encoding="utf-8")
-            temp.replace(STATE_FILE)
-        except Exception:
-            # A API continua operando em memoria; o painel pode informar que o estado e temporario.
-            return
+            if interrupted_id:
+                self.db.execute(
+                    "UPDATE forecasts SET status='INTERRUPTED' WHERE forecast_id=? AND client_id=? AND symbol=? AND status='PENDING'",
+                    (interrupted_id, client_id, symbol),
+                )
+            if resolved:
+                self.db.execute(
+                    """UPDATE forecasts SET status=?, actual_digit=?, actual_parity=?, hit=?, brier=?, resolved_at=?
+                       WHERE forecast_id=? AND client_id=? AND symbol=?""",
+                    (
+                        str(resolved.get("status", "EVALUATED")),
+                        int(resolved["actual_digit"]),
+                        str(resolved["actual_parity"]),
+                        1 if resolved.get("hit") else 0,
+                        float(resolved["brier"]),
+                        float(resolved["resolved_at"]),
+                        str(resolved["forecast_id"]), client_id, symbol,
+                    ),
+                )
+            if created:
+                self.db.execute(
+                    """INSERT OR IGNORE INTO forecasts
+                       (forecast_id, client_id, symbol, seq, created_at, p_even, p_odd, prediction, modules_json, status)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING')""",
+                    (
+                        str(created["forecast_id"]), client_id, symbol,
+                        int(created["seq"]), float(created["created_at"]),
+                        float(created["p_even"]), float(created["p_odd"]),
+                        str(created["prediction"]),
+                        json.dumps(created.get("modules", []), separators=(",", ":"), allow_nan=False),
+                    ),
+                )
+            self.db.commit()
+            self.prediction_db_saved = True
+            self.prediction_db_error = None
+            return True
+        except Exception as exc:
+            try:
+                self.db.rollback()
+            except Exception:
+                pass
+            self.prediction_db_saved = False
+            self.prediction_db_error = str(exc)[:240]
+            return False
+
+    def recent_forecasts(self, client_id: str, symbol: str, limit: int = 25) -> tuple[list[dict[str, Any]], int]:
+        if self.db is None:
+            return [], 0
+        limit = max(1, min(MAX_FORECAST_PAGE, int(limit)))
+        try:
+            total = self.db.execute(
+                "SELECT COUNT(*) FROM forecasts WHERE client_id=? AND symbol=?",
+                (client_id, symbol),
+            ).fetchone()[0]
+            rows = self.db.execute(
+                """SELECT forecast_id, seq, created_at, p_even, p_odd, prediction, modules_json,
+                          status, actual_digit, actual_parity, hit, brier, resolved_at
+                   FROM forecasts WHERE client_id=? AND symbol=?
+                   ORDER BY created_at DESC LIMIT ?""",
+                (client_id, symbol, limit),
+            ).fetchall()
+            forecasts = []
+            for row in rows:
+                try:
+                    modules = json.loads(row[6]) if row[6] else []
+                except Exception:
+                    modules = []
+                forecasts.append({
+                    "forecast_id": row[0], "seq": row[1], "created_at": row[2],
+                    "p_even": row[3], "p_odd": row[4], "prediction": row[5],
+                    "modules": modules, "status": row[7], "actual_digit": row[8],
+                    "actual_parity": row[9], "hit": (None if row[10] is None else bool(row[10])),
+                    "brier": row[11], "resolved_at": row[12],
+                })
+            return forecasts, int(total)
+        except Exception as exc:
+            self.prediction_db_error = str(exc)[:240]
+            return [], 0
 
     def get(self, client_id: str, symbol: str) -> NeuralSession:
         key = (client_id, symbol)
@@ -959,7 +1230,7 @@ class NeuralRegistry:
                 self._save()
                 self.ticks_since_save = 0
 
-    def snapshot(self, client_id: str, symbol: str) -> dict[str, Any]:
+    def snapshot(self, client_id: str, symbol: str, forecast_limit: int = 25) -> dict[str, Any]:
         with self.lock:
             session = self.get(client_id, symbol)
             modules = []
@@ -975,10 +1246,12 @@ class NeuralRegistry:
                     "recent_brier": metrics["brier"],
                 })
             recent = list(session.ensemble_rolling)
+            forecasts, forecast_total = self.recent_forecasts(client_id, symbol, forecast_limit)
             return {
                 "ok": True,
                 "symbol": symbol,
                 "history_size": len(session.history),
+                "last_seq": session.last_seq,
                 "forecast_count": session.ensemble_n,
                 "accuracy": session.ensemble_correct / session.ensemble_n if session.ensemble_n else None,
                 "recent_accuracy": _mean([x["hit"] for x in recent]) if recent else None,
@@ -986,10 +1259,16 @@ class NeuralRegistry:
                 "recent_brier_n": len(recent),
                 "brier_reference": 0.25,
                 "brier_delta": (_mean([x["brier"] for x in recent]) - 0.25) if recent else None,
+                "require_brier_improvement": session.require_brier_improvement,
+                "brier_policy_initialized": session.brier_policy_initialized,
                 "tick_gaps": session.tick_gaps,
                 "math_errors": session.math_errors,
+                "resync_count": session.resync_count,
                 "modules": modules,
                 "last_prediction": session.last_response,
+                "forecast_history": forecasts,
+                "forecast_total": forecast_total,
+                "persistence": self.persistence_status(),
             }
 
     def reset(self, client_id: str, symbol: str, reset_weights: bool) -> None:
@@ -1040,9 +1319,10 @@ async def health() -> JSONResponse:
             "status": "ok",
             "app": "Deriv Even/Odd AI",
             "mode": "demo-only",
-            "neural_engine": "multi-window-online-mlp-v2",
+            "neural_engine": "multi-window-online-mlp-v2-persistent",
             "windows": list(WINDOWS),
             "minimum_evaluations": MIN_EVALUATIONS,
+            "prediction_storage": NEURAL.persistence_status(),
         },
         headers={"Cache-Control": "no-store"},
     )
@@ -1112,27 +1392,31 @@ async def create_demo_otp(payload: OTPRequest) -> JSONResponse:
 
 @app.post("/api/neural/seed")
 async def neural_seed(payload: NeuralSeedRequest) -> JSONResponse:
-    """Carrega ate 1000 digitos historicos como contexto, sem treina-los retrospectivamente."""
+    """Inicializa ou restaura o contexto sem apagar pesos e metricas existentes."""
     with NEURAL.lock:
         session = NEURAL.get(payload.client_id, payload.symbol)
-        session.seed(payload.digits)
-        result = {
-            "ok": True,
-            "symbol": payload.symbol,
-            "history_size": len(session.history),
-            "windows": [
-                {"window": w, "history_ready": len(session.history) >= w, "samples": session.models[w].n}
-                for w in WINDOWS
-            ],
-            "message": "Historico carregado como contexto. O aprendizado avaliavel comeca nos proximos ticks.",
-        }
+        seed_info = session.seed(payload.digits)
+        if seed_info.get("interrupted_forecast_id"):
+            NEURAL._write_prediction_events(
+                payload.client_id, payload.symbol, None, None,
+                str(seed_info["interrupted_forecast_id"]),
+            )
         NEURAL.save_if_needed(force=True)
+        result = NEURAL.snapshot(payload.client_id, payload.symbol, 30)
+        result.update({
+            "resumed": bool(seed_info.get("resumed")),
+            "message": (
+                "Estado neural restaurado; pesos, metricas e previsoes anteriores preservados."
+                if seed_info.get("resumed") else
+                "Historico inicial carregado como contexto. O aprendizado avaliavel comeca nos proximos ticks."
+            ),
+        })
         return JSONResponse(content=result, headers={"Cache-Control": "no-store"})
 
 
 @app.post("/api/neural/tick")
 async def neural_tick(payload: NeuralTickRequest) -> JSONResponse:
-    """Recebe um novo digito em ordem e devolve previsao multijanelas para o proximo tick."""
+    """Recebe um novo digito, atualiza o modelo e persiste previsao/resultado."""
     with NEURAL.lock:
         session = NEURAL.get(payload.client_id, payload.symbol)
         try:
@@ -1145,15 +1429,70 @@ async def neural_tick(payload: NeuralTickRequest) -> JSONResponse:
                 status_code=503,
                 detail="Neural Math Guardian bloqueou o calculo. Nenhum sinal de operacao foi autorizado.",
             ) from exc
-        NEURAL.save_if_needed()
+        if not result.get("duplicate"):
+            NEURAL._write_prediction_events(
+                payload.client_id,
+                payload.symbol,
+                result.get("resolved_forecast"),
+                result.get("new_forecast"),
+            )
+        # Estado dos pesos e metricas e salvo em cada tick; previsoes sao gravadas
+        # em SQLite com commit em cada evento, sem depender do proximo lote de 10 ticks.
+        NEURAL.save_if_needed(force=True)
+        persistence = NEURAL.persistence_status()
+        result["persistence"] = persistence
+        if not result.get("duplicate") and not (
+            persistence.get("prediction_history_saved") and persistence.get("model_state_saved")
+        ):
+            result["eligible_for_demo_trade"] = False
+            result["trade_block_reason"] = "Salvamento das previsoes/estado neural falhou; operacao bloqueada ate restabelecer a persistencia."
         return JSONResponse(content=result, headers={"Cache-Control": "no-store"})
 
 
 @app.post("/api/neural/state")
 async def neural_state(payload: NeuralStateRequest) -> JSONResponse:
     with NEURAL.lock:
-        result = NEURAL.snapshot(payload.client_id, payload.symbol)
+        result = NEURAL.snapshot(payload.client_id, payload.symbol, 30)
         return JSONResponse(content=result, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/neural/settings")
+async def neural_settings(payload: NeuralSettingsRequest) -> JSONResponse:
+    with NEURAL.lock:
+        session = NEURAL.get(payload.client_id, payload.symbol)
+        session.require_brier_improvement = bool(payload.require_brier_improvement)
+        session.brier_policy_initialized = True
+        session.updated_at = time.time()
+        NEURAL.save_if_needed(force=True)
+        return JSONResponse(
+            content={
+                "ok": True,
+                "require_brier_improvement": session.require_brier_improvement,
+                "message": (
+                    "Filtro Brier ativo: o modelo precisa ficar abaixo de 0,25000."
+                    if session.require_brier_improvement else
+                    "Filtro Brier dispensado: os demais filtros estatisticos e matematicos continuam obrigatorios."
+                ),
+                "persistence": NEURAL.persistence_status(),
+            },
+            headers={"Cache-Control": "no-store"},
+        )
+
+
+@app.post("/api/neural/forecasts")
+async def neural_forecasts(payload: NeuralForecastRequest) -> JSONResponse:
+    with NEURAL.lock:
+        forecasts, total = NEURAL.recent_forecasts(payload.client_id, payload.symbol, payload.limit)
+        return JSONResponse(
+            content={
+                "ok": True,
+                "symbol": payload.symbol,
+                "forecasts": forecasts,
+                "total": total,
+                "persistence": NEURAL.persistence_status(),
+            },
+            headers={"Cache-Control": "no-store"},
+        )
 
 
 @app.post("/api/neural/reset")
@@ -1166,7 +1505,12 @@ async def neural_reset(payload: NeuralResetRequest) -> JSONResponse:
             headers={"Cache-Control": "no-store"},
         )
 
-
 @app.on_event("shutdown")
 def save_neural_state_on_shutdown() -> None:
     NEURAL.save_if_needed(force=True)
+    if NEURAL.db is not None:
+        try:
+            NEURAL.db.commit()
+            NEURAL.db.close()
+        except Exception:
+            pass
