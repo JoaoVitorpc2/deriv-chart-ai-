@@ -1,0 +1,13 @@
+{
+  "name": "Deriv Even/Odd AI",
+  "short_name": "EvenOdd AI",
+  "description": "Análise adaptativa Digit Even/Odd para Deriv, em conta demo.",
+  "start_url": "/",
+  "scope": "/",
+  "display": "standalone",
+  "background_color": "#080d19",
+  "theme_color": "#0b1020",
+  "icons": [
+    {"src": "/static/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable"}
+  ]
+}

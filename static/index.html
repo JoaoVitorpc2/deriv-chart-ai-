@@ -1,0 +1,490 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#0b1020">
+  <meta name="description" content="Painel móvel de análise adaptativa Digit Even/Odd para Deriv, com operação restrita à conta demo.">
+  <link rel="manifest" href="/static/manifest.webmanifest">
+  <link rel="icon" href="/static/icon.svg" type="image/svg+xml">
+  <title>Deriv Even/Odd AI</title>
+  <style>
+    :root {
+      color-scheme: dark;
+      --bg:#080d19; --panel:#111a2c; --panel2:#0d1525; --line:#25334b;
+      --text:#edf3ff; --muted:#92a1bb; --blue:#74a7ff; --green:#35d39a;
+      --red:#ff7185; --yellow:#f6c85f; --radius:18px;
+    }
+    *{box-sizing:border-box}
+    body{margin:0;background:radial-gradient(circle at 20% 0%,#142342 0,transparent 34%),var(--bg);color:var(--text);font:15px/1.45 Inter,system-ui,-apple-system,Segoe UI,Roboto,Arial,sans-serif}
+    button,input,select{font:inherit}
+    .wrap{width:min(100%,1120px);margin:0 auto;padding:18px 14px 40px}
+    header{display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:18px}
+    .brand{display:flex;align-items:center;gap:11px}
+    .logo{height:42px;width:42px;border-radius:13px;display:grid;place-items:center;background:linear-gradient(135deg,#5f96ff,#2851a2);font-weight:900;font-size:19px;box-shadow:0 8px 25px #2753aa55}
+    h1{font-size:19px;line-height:1.1;margin:0;font-weight:850;letter-spacing:-.4px}
+    .sub{font-size:11px;color:var(--muted);margin-top:4px}
+    .status{display:flex;align-items:center;gap:7px;padding:8px 11px;border:1px solid var(--line);border-radius:999px;color:var(--muted);font-size:12px;white-space:nowrap}
+    .dot{width:8px;height:8px;border-radius:50%;background:#77849a}.dot.on{background:var(--green);box-shadow:0 0 12px #35d39a99}
+    .grid{display:grid;grid-template-columns:1.15fr .85fr;gap:14px;align-items:start}
+    .stack{display:grid;gap:14px;min-width:0}
+    .card{background:linear-gradient(180deg,#121d31,#0e1727);border:1px solid var(--line);border-radius:var(--radius);padding:16px;box-shadow:0 10px 28px #0003;min-width:0}
+    .card h2{font-size:14px;text-transform:uppercase;letter-spacing:.8px;color:#b8c8e3;margin:0 0 13px;font-weight:800}
+    .topline{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:13px}
+    .topline h2{margin:0}
+    .tag{font-size:10px;color:var(--blue);border:1px solid #31558a;background:#14294a;padding:4px 8px;border-radius:99px;white-space:nowrap}
+    .signal{min-height:205px;display:flex;flex-direction:column;align-items:center;justify-content:center;text-align:center;border:1px solid #2b4165;background:radial-gradient(circle at 50% 0%,#1b3155,#101b2e 70%);border-radius:16px;padding:18px 10px}
+    .signal-label{font-size:11px;text-transform:uppercase;letter-spacing:1.2px;color:var(--muted)}
+    .signal-main{font-size:36px;line-height:1;font-weight:950;letter-spacing:-1.2px;margin:12px 0 7px}
+    .signal-main.even{color:var(--green)} .signal-main.odd{color:#ff9a72} .signal-main.wait{color:#b7c4d8;font-size:28px}
+    .confidence{font-size:14px;color:#d8e4f8}.signal-note{font-size:11px;color:var(--muted);margin-top:8px;max-width:340px}
+    .bars{display:grid;gap:10px;margin-top:15px}
+    .barrow{display:grid;grid-template-columns:45px 1fr 43px;gap:8px;align-items:center;font-size:12px;color:var(--muted)}
+    .bar{height:9px;background:#27364e;border-radius:20px;overflow:hidden}.fill{height:100%;width:50%;border-radius:20px;transition:width .2s}.fill.even{background:var(--green)}.fill.odd{background:#ff9a72}
+    .kpis{display:grid;grid-template-columns:repeat(4,1fr);gap:9px}
+    .kpi{background:var(--panel2);border:1px solid var(--line);border-radius:13px;padding:12px 10px;min-width:0}
+    .kpi .v{font-size:21px;font-weight:850;letter-spacing:-.5px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+    .kpi .l{font-size:10px;color:var(--muted);margin-top:4px;text-transform:uppercase;letter-spacing:.45px}
+    .formgrid{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+    label{display:block;font-size:11px;color:var(--muted);margin:0 0 5px}
+    input,select{width:100%;background:#091221;border:1px solid #31415c;border-radius:10px;padding:11px 10px;color:var(--text);outline:none;min-height:43px}
+    input:focus,select:focus{border-color:#6c9eff;box-shadow:0 0 0 2px #6c9eff20}
+    input[type=checkbox]{width:18px;height:18px;min-height:0;accent-color:#65a1ff}
+    .field{min-width:0}
+    .buttons{display:flex;gap:8px;flex-wrap:wrap;margin-top:12px}
+    button{border:0;border-radius:11px;padding:11px 14px;color:white;font-weight:800;font-size:12px;background:#315b9d;cursor:pointer;min-height:42px}
+    button:disabled{opacity:.45;cursor:not-allowed}
+    button.secondary{background:#24334b;border:1px solid #3a4e6e;color:#d9e5f9}
+    button.green{background:#157b5c}button.stop{background:#9b3548}button.small{padding:8px 10px;min-height:34px}
+    .hint{font-size:11px;color:var(--muted);margin:9px 0 0}
+    .switchrow{display:flex;align-items:center;gap:9px;margin-top:13px;padding:11px;background:#0b1423;border:1px solid var(--line);border-radius:12px}
+    .switchrow strong{display:block;font-size:12px}.switchrow span{display:block;color:var(--muted);font-size:10px;margin-top:2px}
+    .tickstrip{display:flex;gap:6px;overflow-x:auto;padding:2px 0 5px;scrollbar-width:thin}
+    .digit{flex:0 0 31px;height:35px;border:1px solid var(--line);border-radius:9px;display:grid;place-items:center;font-weight:850;background:#0b1423;font-size:14px}
+    .digit.e{color:var(--green);border-color:#236c58}.digit.o{color:#ff9a72;border-color:#825044}
+    .metrics{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+    .metric{padding:10px;border-radius:11px;background:#0b1423;border:1px solid var(--line)}
+    .metric b{font-size:17px}.metric small{display:block;font-size:10px;color:var(--muted);margin-top:3px}
+    .log{max-height:285px;overflow:auto;display:grid;gap:6px}
+    .logitem{display:grid;grid-template-columns:58px 1fr auto;gap:8px;align-items:center;font-size:11px;border-bottom:1px solid #233149;padding:7px 1px}
+    .logitem:last-child{border-bottom:0}.muted{color:var(--muted)}.win{color:var(--green)}.loss{color:var(--red)}
+    .notice{font-size:11px;color:#c3d1e6;background:#111e32;border:1px solid #344969;border-radius:12px;padding:11px;margin-top:13px}
+    .warning{color:#f5d58a;border-color:#6c5730;background:#2a2416}
+    details summary{cursor:pointer;color:#cfdbef;font-size:12px;font-weight:800;list-style:none;display:flex;justify-content:space-between;align-items:center}
+    details summary::-webkit-details-marker{display:none}
+    .detailsbody{margin-top:14px}
+    .footer{text-align:center;color:#7586a1;font-size:10px;margin:17px 4px 0}
+    .hidden{display:none!important}
+    @media(max-width:820px){.grid{grid-template-columns:1fr}.wrap{padding:14px 11px 30px}.kpis{grid-template-columns:repeat(2,1fr)}.signal{min-height:190px}}
+    @media(max-width:390px){.formgrid{grid-template-columns:1fr}.status{font-size:10px;padding:7px 8px}.brand h1{font-size:17px}.card{padding:13px}.kpi .v{font-size:19px}}
+  </style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand"><div class="logo">EO</div><div><h1>DERIV EVEN/ODD AI</h1><div class="sub">Modelo adaptativo · Digit Even / Digit Odd</div></div></div>
+    <div class="status"><span class="dot" id="statusDot"></span><span id="statusText">Desconectado</span></div>
+  </header>
+
+  <div class="grid">
+    <main class="stack">
+      <section class="card">
+        <div class="topline"><h2>Previsão em tempo real</h2><span class="tag" id="modeTag">SEM CONEXÃO</span></div>
+        <div class="signal">
+          <div class="signal-label" id="signalLabel">Aguardando dados do mercado</div>
+          <div class="signal-main wait" id="signalMain">AGUARDANDO</div>
+          <div class="confidence" id="confidence">—</div>
+          <div class="signal-note" id="signalNote">Conecte-se para carregar o histórico e iniciar o aprendizado.</div>
+        </div>
+        <div class="bars">
+          <div class="barrow"><span>PAR</span><div class="bar"><div id="evenBar" class="fill even" style="width:50%"></div></div><b id="evenPct">50,0%</b></div>
+          <div class="barrow"><span>ÍMPAR</span><div class="bar"><div id="oddBar" class="fill odd" style="width:50%"></div></div><b id="oddPct">50,0%</b></div>
+        </div>
+      </section>
+
+      <section class="kpis">
+        <div class="kpi"><div class="v" id="accuracy">—</div><div class="l">Acerto do modelo</div></div>
+        <div class="kpi"><div class="v" id="forecastCount">0</div><div class="l">Previsões avaliadas</div></div>
+        <div class="kpi"><div class="v" id="tradeCount">0</div><div class="l">Operações demo</div></div>
+        <div class="kpi"><div class="v" id="sessionPL">0.00</div><div class="l">Resultado demo</div></div>
+      </section>
+
+      <section class="card">
+        <div class="topline"><h2>Últimos dígitos</h2><span class="tag" id="tickCounter">0 ticks</span></div>
+        <div class="tickstrip" id="digitStrip"><span class="muted">Sem dados ainda.</span></div>
+        <p class="hint">Verde = par · Laranja = ímpar. O dígito é extraído da cotação conforme a precisão informada pela Deriv.</p>
+      </section>
+
+      <section class="card">
+        <div class="topline"><h2>Aprendizado e validação</h2><span class="tag">FEEDBACK CONTÍNUO</span></div>
+        <div class="metrics">
+          <div class="metric"><b id="recentAccuracy">—</b><small>Acerto nas últimas 100 previsões</small></div>
+          <div class="metric"><b id="brierScore">—</b><small>Erro probabilístico (Brier)</small></div>
+          <div class="metric"><b id="evenSamples">0</b><small>Par observados</small></div>
+          <div class="metric"><b id="oddSamples">0</b><small>Ímpar observados</small></div>
+        </div>
+        <div class="notice">A IA atualiza seus pesos após cada novo tick usando o resultado real. O histórico, os pesos e as métricas ficam salvos neste navegador por ativo. Isso mede e adapta o modelo; não cria previsibilidade onde o mercado não oferece vantagem estatística.</div>
+      </section>
+
+      <section class="card">
+        <div class="topline"><h2>Histórico de eventos</h2><button class="secondary small" id="clearLog">Limpar tela</button></div>
+        <div class="log" id="eventLog"><div class="muted">Os eventos aparecerão aqui.</div></div>
+      </section>
+    </main>
+
+    <aside class="stack">
+      <section class="card">
+        <h2>Configuração da análise</h2>
+        <div class="formgrid">
+          <div class="field"><label for="symbol">Ativo sintético</label><select id="symbol"><option>R_10</option><option>R_25</option><option>R_50</option><option>R_75</option><option>R_100</option></select></div>
+          <div class="field"><label for="minSamples">Mínimo de previsões para operar</label><select id="minSamples"><option value="150">150</option><option value="250" selected>250</option><option value="400">400</option><option value="600">600</option></select></div>
+          <div class="field"><label for="stake">Valor por operação</label><input id="stake" type="number" min="0.35" step="0.01" value="0.35" inputmode="decimal"></div>
+          <div class="field"><label for="maxTrades">Máximo de operações na sessão</label><input id="maxTrades" type="number" min="1" max="100" value="10" inputmode="numeric"></div>
+          <div class="field"><label for="maxLoss">Limite de perda da sessão</label><input id="maxLoss" type="number" min="0.35" step="0.01" value="1.05" inputmode="decimal"></div>
+          <div class="field"><label for="minEdge">Margem acima do ponto de equilíbrio</label><select id="minEdge"><option value="0.01">1%</option><option value="0.02">2%</option><option value="0.025" selected>2,5%</option><option value="0.04">4%</option></select></div>
+        </div>
+        <p class="hint">Sem martingale. Uma operação aberta por vez. A compra só é autorizada quando a probabilidade estimada supera o ponto de equilíbrio do pagamento da Deriv mais a margem configurada.</p>
+      </section>
+
+      <section class="card">
+        <h2>Conexão com a Deriv</h2>
+        <div class="buttons" style="margin-top:0">
+          <button class="secondary" id="connectMarket">Conectar análise grátis</button>
+          <button class="green" id="showDemo">Conectar conta demo</button>
+        </div>
+        <p class="hint">A análise de ticks funciona sem token. Para operar, conecte uma conta demonstração Deriv.</p>
+        <div id="demoBox" class="hidden" style="margin-top:14px">
+          <div class="field"><label for="appId">App ID da aplicação Deriv</label><input id="appId" inputmode="numeric" autocomplete="off" placeholder="App ID"></div>
+          <div class="field" style="margin-top:9px"><label for="apiToken">Token pessoal (PAT) com permissão trade</label><input id="apiToken" type="password" autocomplete="off" placeholder="Cole seu token da Deriv"></div>
+          <div class="buttons"><button class="secondary" id="loadAccounts">Carregar contas demo</button></div>
+          <div class="field" style="margin-top:9px"><label for="account">Conta demonstração</label><select id="account" disabled><option value="">Carregue suas contas primeiro</option></select></div>
+          <div class="buttons"><button class="green" id="connectDemo" disabled>Conectar à demo</button><button class="secondary" id="cancelDemo">Cancelar</button></div>
+          <p class="hint">A conta real é rejeitada pelo servidor. O token é usado apenas para solicitar uma conexão temporária e não é gravado pelo aplicativo.</p>
+        </div>
+        <div class="notice warning">Este projeto está bloqueado para contas reais. Teste em demonstração antes de considerar qualquer uso financeiro.</div>
+      </section>
+
+      <section class="card">
+        <h2>Controle de operações</h2>
+        <div class="switchrow"><input type="checkbox" id="autoTrade"><div><strong>Operar automaticamente na DEMO</strong><span>Começa desligado. Só funciona após conectar uma conta demo.</span></div></div>
+        <div class="buttons"><button class="stop" id="stopBot" disabled>Parar bot</button><button class="secondary" id="disconnect" disabled>Desconectar</button></div>
+        <div class="metrics" style="margin-top:12px">
+          <div class="metric"><b id="wins">0</b><small>Vitórias demo</small></div>
+          <div class="metric"><b id="losses">0</b><small>Derrotas demo</small></div>
+        </div>
+        <p class="hint" id="riskState">Proteções ativas: limite de sessão, limite de perdas consecutivas e uma posição de cada vez.</p>
+      </section>
+
+      <section class="card">
+        <details>
+          <summary>Como configurar sua API Deriv <span>＋</span></summary>
+          <div class="detailsbody">
+            <p class="hint">1. Entre em developers.deriv.com e registre uma aplicação do tipo Personal Access Token (PAT).</p>
+            <p class="hint">2. Gere um token com o escopo <b>trade</b>. Não compartilhe o token nem a senha da Deriv.</p>
+            <p class="hint">3. Informe o App ID e o token acima. O bot consulta suas contas e mostra somente as contas demo compatíveis.</p>
+            <p class="hint">4. Escolha a conta demo e conecte. O bot carrega o histórico e começa a validar previsões.</p>
+          </div>
+        </details>
+      </section>
+    </aside>
+  </div>
+  <div class="footer">Deriv Even/Odd AI · Ferramenta experimental de análise · Não garante lucro nem taxa de acerto.</div>
+</div>
+<script>
+(() => {
+  'use strict';
+  const $ = (id) => document.getElementById(id);
+  const PUBLIC_WS = 'wss://api.derivws.com/trading/v1/options/ws/public';
+  const state = {
+    ws:null, mode:'off', symbol:'R_10', pipSize:2, history:[], lastDigit:null,
+    subscriptionId:null, balance:null, currency:null, balanceRequested:false, lastPrediction:null,
+    pendingProposal:null, activeContract:null, auto:false, paused:false,
+    tickCount:0, session:{trades:0,wins:0,losses:0,pl:0,lossStreak:0},
+    log:[], learner:null, demoUrl:null, requestSeq:20, lastTradeTick:-100000
+  };
+  const STORE_KEY='derivEvenOddAI_v1';
+  let store={learners:{}};
+  try { store=Object.assign(store,JSON.parse(localStorage.getItem(STORE_KEY)||'{}')); } catch(_) {}
+  if(!store.learners) store.learners={};
+
+  function saveStore(){
+    try { localStorage.setItem(STORE_KEY,JSON.stringify(store)); } catch(_) { addLog('Não foi possível salvar o aprendizado neste navegador.','warn'); }
+  }
+  function freshLearner(){return {w:[0,0,0,0,0,0,0,0],n:0,correct:0,brier:0,even:0,odd:0,rolling:[],last100:[]};}
+  function getLearner(symbol){
+    if(!store.learners[symbol]) store.learners[symbol]=freshLearner();
+    const l=store.learners[symbol];
+    if(!Array.isArray(l.w)||l.w.length!==8) store.learners[symbol]=freshLearner();
+    return store.learners[symbol];
+  }
+  state.learner=getLearner(state.symbol);
+
+  function addLog(message,type='info'){
+    const time=new Date().toLocaleTimeString('pt-BR',{hour:'2-digit',minute:'2-digit',second:'2-digit'});
+    state.log.unshift({time,message,type}); state.log=state.log.slice(0,45);
+    $('eventLog').innerHTML=state.log.map(x=>`<div class="logitem"><span class="muted">${x.time}</span><span>${escapeHtml(x.message)}</span><b class="${x.type==='win'?'win':x.type==='loss'?'loss':x.type==='warn'?'':'muted'}">${x.type==='win'?'OK':x.type==='loss'?'ERRO':x.type==='warn'?'!':''}</b></div>`).join('');
+  }
+  function escapeHtml(s){return String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));}
+  function status(text,on=false){$('statusText').textContent=text;$('statusDot').className='dot'+(on?' on':'');}
+  function setMode(mode){state.mode=mode;$('modeTag').textContent=mode==='demo'?'CONTA DEMO':mode==='public'?'ANÁLISE PÚBLICA':'SEM CONEXÃO';$('disconnect').disabled=mode==='off';$('stopBot').disabled=mode==='off';}
+  function send(obj){if(state.ws&&state.ws.readyState===WebSocket.OPEN)state.ws.send(JSON.stringify(obj));else addLog('Conexão WebSocket indisponível.','warn');}
+  function nextId(){state.requestSeq+=1;return state.requestSeq;}
+  function lastDigitFromQuote(quote,pipSize){
+    const n=Number(quote); if(!Number.isFinite(n)) return null;
+    const p=Math.max(0,Math.min(10,Number(pipSize)||0));
+    const str=n.toFixed(p).replace(/\D/g,'');
+    return str.length?Number(str[str.length-1]):null;
+  }
+  function features(history){
+    const n=history.length, last=(k)=>history[n-k]===undefined?0:(history[n-k]%2===0?1:-1);
+    const mean=(len)=>{const a=history.slice(-len);return a.length?a.reduce((s,d)=>s+(d%2===0?1:0),0)/a.length:0.5;};
+    let run=0;if(n){const p=history[n-1]%2;for(let i=n-1;i>=0&&history[i]%2===p;i--)run++;run=Math.min(run,8)*(p===0?1:-1)/8;}
+    const lastCentered=n?(history[n-1]-4.5)/4.5:0;
+    return [1,last(1),last(2),last(3),(mean(20)-.5)*2,(mean(60)-.5)*2,run,lastCentered];
+  }
+  function sigmoid(x){return 1/(1+Math.exp(-Math.max(-20,Math.min(20,x))));}
+  function predictNext(){
+    const l=state.learner, x=features(state.history); let z=0;
+    for(let i=0;i<x.length;i++)z+=l.w[i]*x[i];
+    const raw=sigmoid(z);
+    // Pull early predictions toward 50% until enough out-of-sample feedback exists.
+    const shrink=Math.min(1,Math.max(0,l.n/250));
+    const pEven=.5+(raw-.5)*shrink;
+    return {x,pEven,createdAt:Date.now()};
+  }
+  function learnFromOutcome(digit){
+    if(state.lastPrediction){
+      const l=state.learner, y=digit%2===0?1:0, pred=state.lastPrediction.pEven, err=y-pred;
+      l.n+=1;if((pred>=.5)===(y===1))l.correct+=1;
+      l.brier+=(pred-y)*(pred-y);
+      l.rolling.push({hit:(pred>=.5)===(y===1),brier:(pred-y)*(pred-y)});
+      if(l.rolling.length>300)l.rolling.shift();
+      const rate=.035; // online logistic gradient descent
+      for(let i=0;i<l.w.length;i++)l.w[i]=Math.max(-4,Math.min(4,l.w[i]+rate*err*state.lastPrediction.x[i]));
+      if(l.n%15===0)saveStore();
+    }
+    if(digit%2===0)state.learner.even+=1;else state.learner.odd+=1;
+  }
+  function updatePredictionUI(pred){
+    const p=pred.pEven, odd=1-p, evenPct=(p*100).toFixed(1),oddPct=(odd*100).toFixed(1);
+    $('evenBar').style.width=evenPct+'%';$('oddBar').style.width=oddPct+'%';$('evenPct').textContent=evenPct.replace('.',',')+'%';$('oddPct').textContent=oddPct.replace('.',',')+'%';
+    const side=p>=.5?'PAR':'ÍMPAR', prob=Math.max(p,odd), l=state.learner;
+    const enough=l.n>=Number($('minSamples').value);
+    const candidate=prob>=.55&&enough;
+    $('signalLabel').textContent='PREVISÃO PARA O PRÓXIMO TICK';
+    $('signalMain').textContent=side;$('signalMain').className='signal-main '+(side==='PAR'?'even':'odd');
+    $('confidence').textContent='Probabilidade estimada: '+(prob*100).toFixed(1).replace('.',',')+'%';
+    $('signalNote').textContent=candidate?'Amostra mínima atingida. Ainda é necessário comparar a probabilidade com o pagamento oferecido pela Deriv.':`Aguardando evidência fora da amostra: ${l.n}/${$('minSamples').value} previsões avaliadas. Não operar.`;
+  }
+  function renderDigits(){
+    const arr=state.history.slice(-30).reverse();
+    $('digitStrip').innerHTML=arr.length?arr.map(d=>`<span class="digit ${d%2===0?'e':'o'}">${d}</span>`).join(''):'<span class="muted">Sem dados ainda.</span>';
+    $('tickCounter').textContent=state.tickCount+' ticks';
+  }
+  function renderStats(){
+    const l=state.learner, total=l.n, acc=total?100*l.correct/total:null;
+    const recent=l.rolling.slice(-100), recentAcc=recent.length?100*recent.filter(x=>x.hit).length/recent.length:null;
+    const recentBrier=recent.length?recent.reduce((s,x)=>s+x.brier,0)/recent.length:null;
+    $('accuracy').textContent=acc===null?'—':acc.toFixed(1).replace('.',',')+'%';
+    $('forecastCount').textContent=String(total);
+    $('recentAccuracy').textContent=recentAcc===null?'—':recentAcc.toFixed(1).replace('.',',')+'%';
+    $('brierScore').textContent=recentBrier===null?'—':recentBrier.toFixed(3).replace('.',',');
+    $('evenSamples').textContent=String(l.even);$('oddSamples').textContent=String(l.odd);
+    $('tradeCount').textContent=String(state.session.trades);
+    $('wins').textContent=String(state.session.wins);$('losses').textContent=String(state.session.losses);
+    $('sessionPL').textContent=state.session.pl.toFixed(2);
+    $('sessionPL').style.color=state.session.pl>0?'var(--green)':state.session.pl<0?'var(--red)':'var(--text)';
+  }
+  function onTick(tick){
+    if(tick.symbol&&tick.symbol!==state.symbol)return;
+    if(Number.isFinite(Number(tick.pip_size)))state.pipSize=Number(tick.pip_size);
+    const digit=lastDigitFromQuote(tick.quote,state.pipSize);if(digit===null)return;
+    learnFromOutcome(digit);
+    state.history.push(digit);if(state.history.length>1200)state.history.shift();
+    state.lastDigit=digit;state.tickCount++;
+    const pred=predictNext();state.lastPrediction=pred;
+    updatePredictionUI(pred);renderDigits();renderStats();
+    const min=Number($('minSamples').value);
+    if(state.auto&&state.mode==='demo'&&!state.paused&&state.learner.n>=min)maybeRequestTrade(pred);
+  }
+  function onHistory(data){
+    const h=data.history||{};const prices=h.prices||[];
+    const pip=data.pip_size??h.pip_size??state.pipSize;state.pipSize=Number(pip)||state.pipSize;
+    const digits=prices.map(q=>lastDigitFromQuote(q,state.pipSize)).filter(d=>d!==null);
+    state.history=digits.slice(-1000);state.tickCount=state.history.length;
+    state.lastPrediction=null;
+    // Historical quotes initialize context only; they are not counted as successful model forecasts.
+    renderDigits();renderStats();
+    if(state.history.length){const pred=predictNext();state.lastPrediction=pred;updatePredictionUI(pred);addLog(`${state.history.length} ticks históricos carregados para ${state.symbol}.`);}
+    else addLog('A Deriv não retornou histórico para este ativo.','warn');
+  }
+  function requestFeed(){
+    state.history=[];state.tickCount=0;state.subscriptionId=null;state.lastPrediction=null;
+    const sym=state.symbol;
+    send({ticks_history:sym,count:1000,end:'latest',style:'ticks',req_id:nextId()});
+    send({ticks:sym,subscribe:1,req_id:nextId()});
+    if(state.mode==='demo'&&!state.balanceRequested){send({balance:1,subscribe:1,req_id:nextId()});state.balanceRequested=true;}
+  }
+  function connectSocket(url,mode){
+    if(state.ws){try{state.ws.close();}catch(_){}state.ws=null;}
+    status('Conectando…',false);setMode('off');state.auto=false;state.balance=null;state.currency=null;state.balanceRequested=false;$('autoTrade').checked=false;
+    const ws=new WebSocket(url);state.ws=ws;
+    ws.onopen=()=>{
+      if(state.ws!==ws)return;
+      setMode(mode);status(mode==='demo'?'Demo conectada':'Mercado conectado',true);
+      $('stopBot').disabled=false;$('disconnect').disabled=false;
+      addLog(mode==='demo'?'Conectado à conta demonstração.':'Conexão pública estabelecida.');
+      requestFeed();
+    };
+    ws.onmessage=(event)=>{
+      if(state.ws!==ws)return;
+      let data;try{data=JSON.parse(event.data);}catch(_){return;}
+      if(data.error){
+        addLog(data.error.message||'Erro retornado pela Deriv.','warn');
+        if(state.pendingProposal){state.pendingProposal=null;}
+        return;
+      }
+      if(data.msg_type==='history'){onHistory(data);return;}
+      if(data.msg_type==='tick'&&data.tick){
+        if(data.subscription?.id)state.subscriptionId=data.subscription.id;
+        onTick(data.tick);return;
+      }
+      if(data.msg_type==='balance'&&data.balance){
+        state.balance=Number(data.balance.balance);state.currency=data.balance.currency||state.currency;
+        addLog(`Saldo demo atualizado (${state.currency||''}).`);return;
+      }
+      if(data.msg_type==='proposal'&&state.pendingProposal){handleProposal(data);return;}
+      if(data.msg_type==='buy'&&data.buy){handleBuy(data);return;}
+      if(data.msg_type==='proposal_open_contract'&&data.proposal_open_contract){handleContract(data.proposal_open_contract);return;}
+    };
+    ws.onerror=()=>{addLog('Falha na conexão WebSocket. Verifique a rede e tente novamente.','warn');};
+    ws.onclose=()=>{
+      if(state.ws!==ws)return;
+      state.ws=null;setMode('off');status('Desconectado',false);state.auto=false;$('autoTrade').checked=false;
+      $('stopBot').disabled=true;$('disconnect').disabled=true;state.pendingProposal=null;state.activeContract=null;
+      addLog('Conexão encerrada.');
+    };
+  }
+  async function connectPublic(){
+    if(state.ws)disconnectNow();
+    connectSocket(PUBLIC_WS,'public');
+  }
+  async function apiPost(path,payload){
+    const r=await fetch(path,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)});
+    let data={};try{data=await r.json();}catch(_){}
+    if(!r.ok)throw new Error(data.detail||`Falha HTTP ${r.status}`);
+    return data;
+  }
+  async function loadDemoAccounts(){
+    const token=$('apiToken').value.trim(),appId=$('appId').value.trim();
+    if(!token||!appId){addLog('Informe o App ID e o token PAT.','warn');return;}
+    $('loadAccounts').disabled=true;$('loadAccounts').textContent='Consultando…';
+    try{
+      const data=await apiPost('/api/accounts',{token,app_id:appId});
+      const sel=$('account');sel.innerHTML='';
+      if(!data.accounts?.length){sel.innerHTML='<option value="">Nenhuma conta demo retornada</option>';sel.disabled=true;$('connectDemo').disabled=true;addLog('Nenhuma conta demo foi encontrada neste token.','warn');return;}
+      for(const a of data.accounts){const opt=document.createElement('option');opt.value=a.account_id;opt.textContent=`${a.name||'DEMO'} · ${a.account_id}${a.currency?' · '+a.currency:''}`;opt.dataset.currency=a.currency||'';sel.appendChild(opt);}
+      sel.disabled=false;$('connectDemo').disabled=false;addLog(`${data.accounts.length} conta(s) demo localizada(s).`);
+    }catch(e){addLog(e.message,'warn');}
+    finally{$('loadAccounts').disabled=false;$('loadAccounts').textContent='Carregar contas demo';}
+  }
+  async function connectDemo(){
+    const token=$('apiToken').value.trim(),appId=$('appId').value.trim(),accountId=$('account').value;
+    if(!token||!appId||!accountId){addLog('Preencha as credenciais e selecione uma conta demo.','warn');return;}
+    $('connectDemo').disabled=true;$('connectDemo').textContent='Conectando…';
+    try{
+      const data=await apiPost('/api/otp',{token,app_id:appId,account_id:accountId});
+      if(data.mode!=='demo'||!String(data.url).includes('/ws/demo?'))throw new Error('O servidor não autorizou essa conta.');
+      $('apiToken').value=''; // Avoid leaving the PAT in the visible form.
+      state.demoUrl=data.url;connectSocket(data.url,'demo');$('demoBox').classList.add('hidden');
+    }catch(e){addLog(e.message,'warn');}
+    finally{$('connectDemo').disabled=false;$('connectDemo').textContent='Conectar à demo';}
+  }
+  function getThreshold(){return .55;}
+  function maybeRequestTrade(pred){
+    if(state.pendingProposal||state.activeContract||state.mode!=='demo'||!state.currency)return;
+    const l=state.learner,prob=Math.max(pred.pEven,1-pred.pEven),minSamples=Number($('minSamples').value);
+    if(l.n<minSamples||prob<getThreshold())return;
+    if(state.tickCount-state.lastTradeTick<5)return;
+    if(state.session.trades>=Number($('maxTrades').value)){pauseBot('Limite de operações da sessão atingido.');return;}
+    if(state.session.pl<=-Math.abs(Number($('maxLoss').value))){pauseBot('Limite de perda da sessão atingido.');return;}
+    if(state.session.lossStreak>=3){pauseBot('Três perdas consecutivas. Bot pausado por proteção.');return;}
+    const type=pred.pEven>=.5?'DIGITEVEN':'DIGITODD';
+    const amount=Number($('stake').value);
+    if(!Number.isFinite(amount)||amount<.35){pauseBot('Valor mínimo configurado inválido (mínimo 0,35).');return;}
+    state.pendingProposal={type,prob,amount,symbol:state.symbol,tick:state.tickCount};
+    state.lastTradeTick=state.tickCount;
+    send({proposal:1,amount,basis:'stake',contract_type:type,currency:state.currency,duration:1,duration_unit:'t',underlying_symbol:state.symbol,req_id:nextId()});
+  }
+  function handleProposal(data){
+    const p=data.proposal;if(!p||!state.pendingProposal)return;
+    const pending=state.pendingProposal;state.pendingProposal=null;
+    if(state.tickCount>pending.tick){addLog('Sinal expirou antes da proposta chegar; operação descartada.');return;}
+    const ask=Number(p.ask_price),payout=Number(p.payout),breakEven=ask>0&&payout>0?ask/payout:1;
+    if(!Number.isFinite(ask)||!Number.isFinite(payout)||!p.id){addLog('Proposta da Deriv incompleta; operação cancelada.','warn');return;}
+    if(!state.auto||state.paused){addLog('Compra cancelada: o bot foi pausado antes da resposta da proposta.');return;}
+    if(pending.prob<breakEven+Number($('minEdge').value)){
+      addLog(`Sem vantagem: previsão ${(pending.prob*100).toFixed(1)}%, ponto de equilíbrio ${(breakEven*100).toFixed(1)}%.`);
+      return;
+    }
+    addLog(`Proposta aprovada (${pending.type==='DIGITEVEN'?'PAR':'ÍMPAR'}); enviando compra demo.`);
+    send({buy:p.id,price:ask,req_id:nextId()});
+  }
+  function handleBuy(data){
+    const buy=data.buy;if(!buy?.contract_id){addLog('A Deriv não confirmou a compra.','warn');return;}
+    state.session.trades+=1;state.activeContract=String(buy.contract_id);renderStats();
+    addLog(`Contrato demo ${buy.contract_id} comprado.`);
+    send({proposal_open_contract:1,contract_id:buy.contract_id,subscribe:1,req_id:nextId()});
+  }
+  function handleContract(c){
+    if(!state.activeContract||String(c.contract_id)!==String(state.activeContract))return;
+    const ended=Boolean(c.is_sold)||Boolean(c.is_expired)||c.status==='won'||c.status==='lost'||c.status==='sold';
+    if(!ended)return;
+    const profit=Number(c.profit)||0;state.session.pl+=profit;
+    if(profit>0){state.session.wins+=1;state.session.lossStreak=0;addLog(`Contrato encerrado com lucro ${profit.toFixed(2)} ${state.currency||''}.`,'win');}
+    else{state.session.losses+=1;state.session.lossStreak+=1;addLog(`Contrato encerrado com resultado ${profit.toFixed(2)} ${state.currency||''}.`,'loss');}
+    state.activeContract=null;renderStats();
+    if(state.session.pl<=-Math.abs(Number($('maxLoss').value)))pauseBot('Limite de perda da sessão atingido.');
+    else if(state.session.lossStreak>=3)pauseBot('Três perdas consecutivas.');
+    else if(state.session.trades>=Number($('maxTrades').value))pauseBot('Limite de operações atingido.');
+  }
+  function pauseBot(reason){state.paused=true;state.auto=false;state.pendingProposal=null;$('autoTrade').checked=false;addLog(reason,'warn');$('riskState').textContent='BOT PAUSADO: '+reason;}
+  function disconnectNow(){
+    if(state.activeContract){addLog('Aguarde o contrato demo aberto ser encerrado antes de desconectar.','warn');return;}
+    state.auto=false;$('autoTrade').checked=false;
+    if(state.ws){const old=state.ws;state.ws=null;try{old.close();}catch(_){}}
+    setMode('off');status('Desconectado',false);$('disconnect').disabled=true;$('stopBot').disabled=true;
+    state.pendingProposal=null;state.activeContract=null;
+  }
+  function switchSymbol(){
+    if(state.activeContract||state.pendingProposal){addLog('Não altere o ativo enquanto houver operação ou proposta pendente.','warn');$('symbol').value=state.symbol;return;}
+    state.symbol=$('symbol').value;state.learner=getLearner(state.symbol);state.history=[];state.tickCount=0;state.lastPrediction=null;renderDigits();renderStats();
+    if(state.ws&&state.ws.readyState===WebSocket.OPEN){if(state.subscriptionId)send({forget:state.subscriptionId,req_id:nextId()});requestFeed();}
+    else{$('signalLabel').textContent='Aguardando dados do mercado';$('signalMain').textContent='AGUARDANDO';$('signalMain').className='signal-main wait';$('confidence').textContent='—';$('signalNote').textContent='Conecte-se para carregar o histórico.';}
+    addLog(`Ativo selecionado: ${state.symbol}.`);
+  }
+
+  $('connectMarket').addEventListener('click',connectPublic);
+  $('showDemo').addEventListener('click',()=>$('demoBox').classList.toggle('hidden'));
+  $('cancelDemo').addEventListener('click',()=>$('demoBox').classList.add('hidden'));
+  $('loadAccounts').addEventListener('click',loadDemoAccounts);
+  $('connectDemo').addEventListener('click',connectDemo);
+  $('disconnect').addEventListener('click',disconnectNow);
+  $('stopBot').addEventListener('click',()=>{state.auto=false;state.paused=true;state.pendingProposal=null;$('autoTrade').checked=false;addLog('Bot pausado pelo usuário.');$('riskState').textContent='Bot pausado manualmente.';});
+  $('autoTrade').addEventListener('change',(e)=>{
+    if(e.target.checked){
+      if(state.mode!=='demo'){e.target.checked=false;addLog('Para operar, conecte primeiro uma conta demo.','warn');return;}
+      state.paused=false;state.auto=true;$('riskState').textContent='Operação automática DEMO ativa. Proteções de risco habilitadas.';addLog('Operação automática ativada em conta demo.');
+    }else{state.auto=false;addLog('Operação automática desativada.');}
+  });
+  $('symbol').addEventListener('change',switchSymbol);
+  $('minSamples').addEventListener('change',()=>{if(state.lastPrediction)updatePredictionUI(state.lastPrediction);});
+  $('clearLog').addEventListener('click',()=>{state.log=[];$('eventLog').innerHTML='<div class="muted">Tela limpa.</div>';});
+  window.addEventListener('beforeunload',()=>{saveStore();if(state.ws)state.ws.close();});
+  document.addEventListener('visibilitychange',()=>{if(document.visibilityState==='hidden')saveStore();});
+  if('serviceWorker' in navigator){window.addEventListener('load',()=>navigator.serviceWorker.register('/sw.js').catch(()=>{}));}
+  renderStats();renderDigits();
+})();
+</script>
+</body>
+</html>
