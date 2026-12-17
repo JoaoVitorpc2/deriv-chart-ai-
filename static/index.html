@@ -141,8 +141,8 @@
           <div class="metric"><b id="evenSamples">0</b><small>Par observados</small></div>
           <div class="metric"><b id="oddSamples">0</b><small>Ímpar observados</small></div>
         </div>
-        <div class="notice">Seis redes neurais independentes analisam as janelas de 10, 25, 50, 75, 100 e 1000 ticks. Cada rede só aprende depois de receber o resultado real seguinte. Os 1000 ticks históricos servem como contexto inicial e não são contados como previsões avaliadas. O modelo mede desempenho; não cria previsibilidade onde o mercado não oferece vantagem estatística.</div>
-        <div class="switchrow"><input type="checkbox" id="brierRequirement" checked><div><strong>Exigir Brier abaixo de 0,25000 para operar</strong><span>Desmarque para dispensar somente o filtro Brier. Os demais filtros estatísticos, a confiança mínima e o validador matemático continuam ativos.</span></div></div>
+        <div class="notice">Seis redes neurais independentes analisam as janelas de 10, 25, 50, 75, 100 e 1000 ticks. Cada rede só aprende depois de receber o resultado real seguinte. Os 1000 ticks históricos servem como contexto inicial e não são contados como previsões avaliadas. A direção é decidida por maioria igualitária: 4 de 6 redes. Sem maioria, não há entrada. O modelo não garante vantagem em resultados aleatórios.</div>
+        <div class="switchrow"><input type="checkbox" id="brierRequirement" checked><div><strong>Exigir Brier abaixo de 0,25000 para operar</strong><span>Filtro adicional opcional. A direção vem da maioria mínima de 4 das 6 redes; a análise ainda exige amostra mínima, sincronização correta e validação matemática.</span></div></div>
       </section>
 
       <section class="card">
@@ -483,20 +483,27 @@
     }
     const p=pred.pEven, odd=1-p, evenPct=(p*100).toFixed(1),oddPct=(odd*100).toFixed(1);
     $('evenBar').style.width=evenPct+'%';$('oddBar').style.width=oddPct+'%';$('evenPct').textContent=evenPct.replace('.',',')+'%';$('oddPct').textContent=oddPct.replace('.',',')+'%';
-    const side=p>=.5?'PAR':'ÍMPAR', prob=Math.max(p,odd);
+    const decision=pred.decision||'WAIT';
+    const side=decision==='EVEN'?'PAR':decision==='ODD'?'ÍMPAR':'SEM MAIORIA';
     const neural=state.neuralResult;
     const samples=neural?Number(neural.forecast_count||0):Number(pred.samples||0);
     const minimum=Math.max(250,Number($('minSamples').value)||250);
     const eligible=Boolean(neural&&neural.eligible_for_demo_trade);
-    $('signalLabel').textContent='PREVISÃO NEURAL PARA O PRÓXIMO TICK';
-    $('signalMain').textContent=side;$('signalMain').className='signal-main '+(side==='PAR'?'even':'odd');
-    $('confidence').textContent='Probabilidade estimada: '+(prob*100).toFixed(1).replace('.',',')+'%';
+    const votesEven=Number(pred.votesEven??neural?.ensemble?.votes_even??0);
+    const votesOdd=Number(pred.votesOdd??neural?.ensemble?.votes_odd??0);
+    const votesNeutral=Number(pred.votesNeutral??neural?.ensemble?.votes_neutral??0);
+    $('signalLabel').textContent=decision==='WAIT'?'VOTAÇÃO DAS SEIS REDES — SEM MAIORIA':'MAIORIA DAS SEIS REDES PARA O PRÓXIMO TICK';
+    $('signalMain').textContent=side;
+    $('signalMain').className='signal-main '+(decision==='EVEN'?'even':decision==='ODD'?'odd':'wait');
+    $('confidence').textContent=`Votos: PAR ${votesEven}/6 · ÍMPAR ${votesOdd}/6 · neutros ${votesNeutral} | Prob. ponderada: PAR ${evenPct.replace('.',',')}% / ÍMPAR ${oddPct.replace('.',',')}%`;
     if(eligible){
-      $('signalNote').textContent='Filtros estatísticos e matemáticos aprovados. A compra ainda depende do payout e da margem da Deriv.';
+      $('signalNote').textContent='Direção definida por votação igualitária (mínimo 4/6). As barras mostram a probabilidade ponderada; a compra ainda depende do payout, da margem configurada e das proteções de risco da DEMO.';
     }else if(neural&&neural.trade_block_reason){
       $('signalNote').textContent=neural.trade_block_reason+` (${samples}/${minimum} previsões avaliadas).`;
+    }else if(decision==='WAIT'){
+      $('signalNote').textContent='Nenhum lado alcançou 4 votos. O sistema recalcula a votação a cada novo tick e não força uma direção.';
     }else{
-      $('signalNote').textContent=`Aguardando feedback fora da amostra: ${samples}/${minimum} previsões avaliadas. Não operar.`;
+      $('signalNote').textContent=`Sinal por maioria identificado. Aguardando ${samples}/${minimum} previsões avaliadas e os filtros restantes.`;
     }
   }
 
@@ -595,12 +602,13 @@
       const brier=brierValue===null||brierValue===undefined?'—':Number(brierValue).toFixed(5).replace('.',',');
       const hasProbability=m.ready===true&&Number.isFinite(Number(m.p_even));
       const prob=hasProbability?(Number(m.p_even)*100).toFixed(1).replace('.',',')+'% PAR':(m.history_ready?'Aguardando próximo tick':'Contexto incompleto');
+      const voteLabel=m.vote==='EVEN'?'VOTO: PAR':m.vote==='ODD'?'VOTO: ÍMPAR':'VOTO: NEUTRO';
       const samples=Number(m.samples||0), recentN=Number(m.recent_n??Math.min(samples,250));
       const weight=m.ensemble_weight===undefined?0:Number(m.ensemble_weight);
       const scales=Array.isArray(m.feature_scales)?m.feature_scales.join('/'):'';
       const specialization=m.specialization?escapeHtml(m.specialization):'perfil especializado';
       const legacy=m.legacy_metrics?`<small>Versão anterior arquivada: ${m.legacy_metrics.samples||0} amostras · acerto ${m.legacy_metrics.recent_accuracy===null||m.legacy_metrics.recent_accuracy===undefined?'—':(Number(m.legacy_metrics.recent_accuracy)*100).toFixed(1).replace('.',',')+'%'}</small>`:'';
-      return `<div class="metric"><b>${m.window} ticks</b><small>${prob} · ${samples} avaliações novas</small><small>${specialization} · escalas ${scales}</small><small>Acerto recente (${recentN}): ${recentAccuracy}</small><small>Acerto acumulado: ${lifetimeAccuracy} · Brier: ${brier}</small><small>Peso no ensemble: ${(weight*100).toFixed(1).replace('.',',')}%</small>${legacy}</div>`;
+      return `<div class="metric"><b>${m.window} ticks</b><small>${voteLabel} · ${prob}</small><small>${samples} avaliações novas · ${specialization}</small><small>Escalas ${scales} · acerto recente (${recentN}): ${recentAccuracy}</small><small>Acerto acumulado: ${lifetimeAccuracy} · Brier: ${brier}</small><small>Peso probabilístico: ${(weight*100).toFixed(1).replace('.',',')}%</small>${legacy}</div>`;
     }).join('');
     const guard=result.math_guard||{};
     const ok=guard.ok===true&&Number(guard.tick_gaps||0)===0;
@@ -674,7 +682,7 @@
       list.innerHTML='<div class="muted">Nenhuma previsão registrada ainda. As próximas serão salvas automaticamente.</div>';
     }else{
       list.innerHTML=rows.map(item=>{
-        const side=item.prediction==='EVEN'?'PAR':'ÍMPAR';
+        const side=item.prediction==='EVEN'?'PAR':item.prediction==='ODD'?'ÍMPAR':'SEM MAIORIA';
         const probability=(Math.max(Number(item.p_even)||0,Number(item.p_odd)||0)*100).toFixed(1).replace('.',',')+'%';
         const when=Number.isFinite(Number(item.created_at))?new Date(Number(item.created_at)*1000).toLocaleString('pt-BR'):'—';
         let result='PENDENTE',klass='muted';
@@ -725,7 +733,15 @@
     state.neuralResult=snapshot.last_prediction||snapshot;
     const last=snapshot.last_prediction;
     if(last&&last.ensemble&&Number.isFinite(Number(last.ensemble.p_even))){
-      state.lastPrediction={pEven:Number(last.ensemble.p_even),samples:Number(last.forecast_count||0),eligible:Boolean(last.eligible_for_demo_trade)};
+      state.lastPrediction={
+        pEven:Number(last.ensemble.p_even),
+        decision:last.ensemble.decision||'WAIT',
+        votesEven:Number(last.ensemble.votes_even||0),
+        votesOdd:Number(last.ensemble.votes_odd||0),
+        votesNeutral:Number(last.ensemble.votes_neutral||0),
+        samples:Number(last.forecast_count||0),
+        eligible:Boolean(last.eligible_for_demo_trade)
+      };
     }else state.lastPrediction=null;
     renderNeuralStats(state.neuralResult);
     renderNeuralModules(last||snapshot);
@@ -849,7 +865,15 @@
       }
       state.neuralSeq=seq;
       state.neuralResult=result;
-      state.lastPrediction={pEven:Number(result.ensemble.p_even),samples:Number(result.forecast_count||0),eligible:Boolean(result.eligible_for_demo_trade)};
+      state.lastPrediction={
+        pEven:Number(result.ensemble.p_even),
+        decision:result.ensemble.decision||'WAIT',
+        votesEven:Number(result.ensemble.votes_even||0),
+        votesOdd:Number(result.ensemble.votes_odd||0),
+        votesNeutral:Number(result.ensemble.votes_neutral||0),
+        samples:Number(result.forecast_count||0),
+        eligible:Boolean(result.eligible_for_demo_trade)
+      };
       updateSavedForecastsFromTick(result);
       renderNeuralStats(result);renderNeuralModules(result);updatePredictionUI(state.lastPrediction);
       if(state.auto&&state.mode==='demo'&&!state.paused&&result.eligible_for_demo_trade){
@@ -1004,17 +1028,18 @@
     }catch(e){addLog(e.message,'warn');}
     finally{$('connectDemo').disabled=false;$('connectDemo').textContent='Conectar à demo';}
   }
-  function getThreshold(){return .55;}
   function maybeRequestTrade(pred){
     if(state.pendingProposal||state.activeContract||state.mode!=='demo'||!state.currency)return;
-    const prob=Math.max(pred.pEven,1-pred.pEven),minSamples=Math.max(250,Number($('minSamples').value));
-    if(!state.neuralResult||!state.neuralResult.eligible_for_demo_trade||Number(state.neuralResult.forecast_count||0)<minSamples||prob<getThreshold())return;
+    const minSamples=Math.max(250,Number($('minSamples').value));
+    if(!state.neuralResult||!state.neuralResult.eligible_for_demo_trade||Number(state.neuralResult.forecast_count||0)<minSamples)return;
+    if(!pred||!['EVEN','ODD'].includes(pred.decision))return;
     if(state.tickCount-state.lastTradeTick<5)return;
     if(state.session.pl<=-Math.abs(Number($('maxLoss').value))){pauseBot('Limite de perda da sessão atingido.');return;}
     if(state.session.lossStreak>=MAX_CONSECUTIVE_LOSSES){pauseBot('Limite de derrotas consecutivas atingido.');return;}
     const step=Number(state.session.martingaleStep)||0;
     if(step>MAX_MARTINGALE_LEVELS){pauseBot('Limite de níveis do martingale atingido.');return;}
-    const type=pred.pEven>=.5?'DIGITEVEN':'DIGITODD';
+    const type=pred.decision==='EVEN'?'DIGITEVEN':'DIGITODD';
+    const prob=pred.decision==='EVEN'?pred.pEven:1-pred.pEven;
     const baseStake=getBaseStake();
     const amount=getNextStake();
     if(!Number.isFinite(baseStake)||baseStake<.35||!Number.isFinite(amount)||amount<.35){pauseBot('Stake inválida. Use uma stake base de pelo menos 0,35.');return;}
@@ -1038,10 +1063,10 @@
     if(ageTicks>3){addLog('Proposta muito atrasada (mais de 3 ticks); sinal descartado.');return;}
     const current=state.lastPrediction;
     if(!current){addLog('Sem previsão atualizada; proposta descartada.');return;}
-    const currentType=current.pEven>=.5?'DIGITEVEN':'DIGITODD';
-    const currentProb=Math.max(current.pEven,1-current.pEven);
-    if(currentType!==pending.type||currentProb<getThreshold()){
-      addLog('O sinal mudou ou perdeu confiança enquanto a Deriv respondia; compra cancelada.');return;
+    const currentType=current.decision==='EVEN'?'DIGITEVEN':current.decision==='ODD'?'DIGITODD':null;
+    const currentProb=current.decision==='EVEN'?current.pEven:current.decision==='ODD'?1-current.pEven:0;
+    if(!currentType||currentType!==pending.type){
+      addLog('A maioria mudou ou deixou de existir enquanto a Deriv respondia; compra cancelada.');return;
     }
     const ask=Number(p.ask_price),payout=Number(p.payout),breakEven=ask>0&&payout>0?ask/payout:1;
     if(!Number.isFinite(ask)||!Number.isFinite(payout)||!p.id){addLog('Proposta da Deriv incompleta; operação cancelada.','warn');return;}
