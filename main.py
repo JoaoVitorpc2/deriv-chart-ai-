@@ -1,4 +1,4 @@
-"""Deriv Even/Odd AI - Neural V3 com seis redes especializadas e diagnóstico de correlação.
+"""Deriv Even/Odd AI - Neural V3 com votação majoritária igualitária 4/6.
 
 Compatibilidade:
 - Mantem os endpoints /api/accounts e /api/otp usados pelo painel atual.
@@ -55,8 +55,10 @@ WINDOWS: tuple[int, ...] = (10, 25, 50, 75, 100, 1000)
 SYMBOLS = {"R_10", "R_25", "R_50", "R_75", "R_100"}
 FEATURE_COUNT = 19
 HIDDEN_UNITS = 8
-MIN_EVALUATIONS = 250
-ROLLING_SIZE = 250
+MIN_EVALUATIONS = 0
+MAJORITY_VOTES_REQUIRED = 4
+DECISION_POLICY_VERSION = 2
+ROLLING_SIZE = 25
 MIN_CORRELATION_SAMPLES = 100
 ARCHITECTURE_VERSION = 3
 MAX_CLIENTS = 64
@@ -878,7 +880,7 @@ class NeuralSession:
             if len(history) < window:
                 outputs.append({
                     "window": window, "ready": False, "p_even": 0.5,
-                    "p_odd": 0.5, "samples": model.n,
+                    "p_odd": 0.5, "vote": "NEUTRAL", "samples": model.n,
                     "accuracy": None, "brier": None, "ensemble_weight": 0.0,
                     "specialization": WINDOW_PROFILES[window]["name"],
                     "feature_scales": list(WINDOW_PROFILES[window]["scales"]),
@@ -895,12 +897,14 @@ class NeuralSession:
             if not math.isfinite(p_even) or not 0.0 <= p_even <= 1.0:
                 raise ArithmeticError("Probabilidade da janela invalida.")
             model.pending = {"features": features, "p_even": p_even}
+            vote = "EVEN" if p_even > 0.5 else "ODD" if p_even < 0.5 else "NEUTRAL"
             metrics = model.recent_metrics()
             outputs.append({
                 "window": window,
                 "ready": True,
                 "p_even": p_even,
                 "p_odd": 1.0 - p_even,
+                "vote": vote,
                 "samples": model.n,
                 "recent_n": metrics["recent_n"],
                 # Campo padrao e sempre a metrica movel recente; acumulado fica separado.
@@ -977,22 +981,54 @@ class NeuralSession:
             return {
                 "p_even": 0.5, "p_odd": 0.5, "confidence": 0.5,
                 "active_windows": 0, "full_ensemble": False,
-                "weights": {},
+                "weights": {}, "decision": "WAIT",
+                "votes_even": 0, "votes_odd": 0, "votes_neutral": 0,
+                "votes_required": MAJORITY_VOTES_REQUIRED,
+                "vote_agreement": 0.0, "decision_probability": None,
             }
+
         report = self.correlation_report()
         weights = self._ensemble_weights(active)
         for item, weight in zip(active, weights):
             item["ensemble_weight"] = weight
+
+        # A probabilidade ponderada continua disponivel para calibracao e analise.
+        # A DIRECAO do sinal, porem, vem de votos iguais das seis redes: uma rede,
+        # um voto. Assim, uma rede com peso alto nao consegue dominar a decisao.
         p_even = math.fsum(item["p_even"] * weight for item, weight in zip(active, weights))
         if not math.isfinite(p_even) or not 0.0 <= p_even <= 1.0:
             raise ArithmeticError("Saida agregada do ensemble invalida.")
         p_odd = 1.0 - p_even
         if abs((p_even + p_odd) - 1.0) > 1e-12:
             raise ArithmeticError("A soma das probabilidades nao e igual a 1.")
+
+        votes_even = sum(1 for item in active if item.get("vote") == "EVEN")
+        votes_odd = sum(1 for item in active if item.get("vote") == "ODD")
+        votes_neutral = sum(1 for item in active if item.get("vote") not in ("EVEN", "ODD"))
+        if votes_even >= MAJORITY_VOTES_REQUIRED:
+            decision = "EVEN"
+            selected_votes = votes_even
+            decision_probability = p_even
+        elif votes_odd >= MAJORITY_VOTES_REQUIRED:
+            decision = "ODD"
+            selected_votes = votes_odd
+            decision_probability = p_odd
+        else:
+            decision = "WAIT"
+            selected_votes = max(votes_even, votes_odd)
+            decision_probability = None
+
         return {
             "p_even": p_even,
             "p_odd": p_odd,
             "confidence": max(p_even, p_odd),
+            "decision": decision,
+            "votes_even": votes_even,
+            "votes_odd": votes_odd,
+            "votes_neutral": votes_neutral,
+            "votes_required": MAJORITY_VOTES_REQUIRED,
+            "vote_agreement": selected_votes / len(active) if active else 0.0,
+            "decision_probability": decision_probability,
             "active_windows": len(active),
             "full_ensemble": len(active) == len(WINDOWS),
             "weights": {str(item["window"]): weight for item, weight in zip(active, weights)},
@@ -1024,7 +1060,14 @@ class NeuralSession:
 
         if self.ensemble_pending:
             p_even = float(self.ensemble_pending["p_even"])
-            hit = int((p_even >= 0.5) == (target == 1))
+            predicted_side = str(self.ensemble_pending.get("prediction", ""))
+            actual_side = "EVEN" if target == 1 else "ODD"
+            # Compatibilidade para a unica previsao que eventualmente ficou
+            # pendente antes da atualizacao, quando ainda nao havia voto salvo.
+            if predicted_side in ("EVEN", "ODD", "WAIT"):
+                hit = int(predicted_side == actual_side)
+            else:
+                hit = int((p_even >= 0.5) == (target == 1))
             brier = (p_even - target) ** 2
             if not (math.isfinite(p_even) and 0 <= p_even <= 1 and math.isfinite(brier)):
                 raise ArithmeticError("Feedback do ensemble invalido.")
@@ -1080,7 +1123,8 @@ class NeuralSession:
                     {
                         "window": int(item["window"]),
                         "p_even": float(item["p_even"]),
-                            "p_odd": float(item["p_odd"]),
+                        "p_odd": float(item["p_odd"]),
+                        "vote": str(item.get("vote", "NEUTRAL")),
                         "ensemble_weight": float(item.get("ensemble_weight", 0.0)),
                         "specialization": str(item.get("specialization", WINDOW_PROFILES[int(item["window"])]["name"])),
                         "feature_scales": list(item.get("feature_scales", WINDOW_PROFILES[int(item["window"])]["scales"])),
@@ -1093,7 +1137,12 @@ class NeuralSession:
                     "created_at": now,
                     "p_even": float(ensemble["p_even"]),
                     "p_odd": float(ensemble["p_odd"]),
-                    "prediction": "EVEN" if ensemble["p_even"] >= 0.5 else "ODD",
+                    "prediction": str(ensemble["decision"]),
+                    "decision": str(ensemble["decision"]),
+                    "votes_even": int(ensemble["votes_even"]),
+                    "votes_odd": int(ensemble["votes_odd"]),
+                    "votes_neutral": int(ensemble["votes_neutral"]),
+                    "votes_required": int(ensemble["votes_required"]),
                     "modules": module_snapshot,
                     "status": "PENDING",
                     "actual_digit": None,
@@ -1106,6 +1155,7 @@ class NeuralSession:
                     "forecast_id": forecast_id,
                     "seq": int(seq),
                     "p_even": float(ensemble["p_even"]),
+                    "prediction": str(ensemble["decision"]),
                     "modules": module_snapshot,
                 }
             else:
@@ -1116,9 +1166,6 @@ class NeuralSession:
             recent_accuracy = _mean([x["hit"] for x in rolling]) if rolling else None
             recent_brier = _mean([x["brier"] for x in rolling]) if rolling else None
             all_models_ready = all(self.models[w].n >= MIN_EVALUATIONS for w in WINDOWS)
-            wilson_lower = _wilson_lower_bound(
-                sum(1 for x in rolling if x["hit"] >= 1.0), len(rolling)
-            ) if rolling else 0.0
             confidence = float(ensemble["confidence"])
             math_ok = self._math_guard(modules, ensemble)
             # Filtro conservador: amostra minima, as seis janelas ativas,
@@ -1133,9 +1180,9 @@ class NeuralSession:
                 and ensemble["full_ensemble"]
                 and all_models_ready
                 and self.ensemble_n >= MIN_EVALUATIONS
+                and ensemble["decision"] in ("EVEN", "ODD")
+                and max(ensemble["votes_even"], ensemble["votes_odd"]) >= MAJORITY_VOTES_REQUIRED
                 and brier_pass
-                and wilson_lower > 0.50
-                and confidence >= 0.55
             )
             response = {
                 "ok": True,
@@ -1153,7 +1200,6 @@ class NeuralSession:
                 "brier_delta": (recent_brier - 0.25) if recent_brier is not None else None,
                 "require_brier_improvement": self.require_brier_improvement,
                 "brier_filter_passed": brier_pass,
-                "wilson_lower_95": wilson_lower,
                 "modules": modules,
                 "ensemble": ensemble,
                 "correlation": self.correlation_report(),
@@ -1181,8 +1227,10 @@ class NeuralSession:
                     all_models_ready=all_models_ready,
                     ensemble_n=self.ensemble_n,
                     recent_brier=recent_brier,
-                    wilson_lower=wilson_lower,
-                    confidence=confidence,
+                    decision=str(ensemble["decision"]),
+                    votes_even=int(ensemble["votes_even"]),
+                    votes_odd=int(ensemble["votes_odd"]),
+                    votes_required=int(ensemble["votes_required"]),
                     require_brier_improvement=self.require_brier_improvement,
                 ),
                 "new_forecast": new_forecast,
@@ -1213,6 +1261,17 @@ class NeuralSession:
                         return False
                     if abs(item["p_even"] + item["p_odd"] - 1.0) > 1e-12:
                         return False
+            vote_values = [ensemble.get(k) for k in ("votes_even", "votes_odd", "votes_neutral", "votes_required")]
+            if any(not isinstance(value, int) or value < 0 for value in vote_values):
+                return False
+            if sum(vote_values[:3]) != int(ensemble.get("active_windows", 0)):
+                return False
+            if ensemble.get("decision") not in ("EVEN", "ODD", "WAIT"):
+                return False
+            if ensemble["decision"] == "EVEN" and ensemble["votes_even"] < MAJORITY_VOTES_REQUIRED:
+                return False
+            if ensemble["decision"] == "ODD" and ensemble["votes_odd"] < MAJORITY_VOTES_REQUIRED:
+                return False
             for model in self.models.values():
                 model._validate_parameters()
             return True
@@ -1358,26 +1417,11 @@ class NeuralSession:
         return session
 
 
-def _wilson_lower_bound(successes: int, total: int, z: float = 1.96) -> float:
-    if total <= 0:
-        return 0.0
-    if successes < 0 or successes > total:
-        raise ArithmeticError("Contagem invalida no intervalo de Wilson.")
-    p = successes / total
-    z2 = z * z
-    denominator = 1.0 + z2 / total
-    centre = p + z2 / (2.0 * total)
-    margin = z * math.sqrt((p * (1.0 - p) / total) + (z2 / (4.0 * total * total)))
-    result = (centre - margin) / denominator
-    if not math.isfinite(result):
-        raise ArithmeticError("Limite de Wilson nao finito.")
-    return max(0.0, min(1.0, result))
-
-
 def _trade_block_reason(
     *, math_ok: bool, tick_gaps: int, full_ensemble: bool,
     all_models_ready: bool, ensemble_n: int,
-    recent_brier: float | None, wilson_lower: float, confidence: float,
+    recent_brier: float | None, decision: str,
+    votes_even: int, votes_odd: int, votes_required: int,
     require_brier_improvement: bool,
 ) -> str:
     if not math_ok:
@@ -1388,13 +1432,16 @@ def _trade_block_reason(
         return "A janela de 1000 ticks ainda nao esta preenchida."
     if not all_models_ready or ensemble_n < MIN_EVALUATIONS:
         return f"Aguardando pelo menos {MIN_EVALUATIONS} previsoes futuras avaliadas."
+    if decision not in ("EVEN", "ODD"):
+        return (
+            f"Sem maioria: PAR {votes_even}/6 · IMPAR {votes_odd}/6. "
+            f"Sao necessarios pelo menos {votes_required}/6 votos para comprar."
+        )
     if require_brier_improvement and (recent_brier is None or recent_brier >= 0.25):
         return "Filtro Brier ativo: erro recente nao esta abaixo de 0,25000. Desative essa opcao para dispensar somente este filtro."
-    if wilson_lower <= 0.50:
-        return "A taxa de acerto ainda nao demonstra vantagem estatistica com 95% de confianca."
-    if confidence < 0.55:
-        return "Confianca estimada abaixo de 55%."
-    return "Aprovado pelo filtro neural; ainda verificar payout e risco no painel."
+    side = "PAR" if decision == "EVEN" else "IMPAR"
+    votes = votes_even if decision == "EVEN" else votes_odd
+    return f"Maioria aprovada: {side} com {votes}/6 votos; verificar payout e risco no painel."
 
 
 # =============================================================================
@@ -1712,6 +1759,7 @@ class NeuralRegistry:
                     "history_ready": ready,
                     "p_even": p_even,
                     "p_odd": (1.0 - p_even) if p_even is not None else None,
+                    "vote": ("EVEN" if p_even > 0.5 else "ODD" if p_even < 0.5 else "NEUTRAL") if ready and p_even is not None else "NEUTRAL",
                     "samples": model.n,
                     "recent_n": metrics["recent_n"],
                     "accuracy": metrics["accuracy"],
@@ -1746,6 +1794,38 @@ class NeuralRegistry:
                     "active_windows": sum(1 for item in modules if item["ready"]),
                     "full_ensemble": all(item["ready"] for item in modules),
                     "weights": previous_weights,
+                }
+            # Migra tambem o sinal em memoria de sessoes que vieram da V3
+            # anterior, sem apagar os pesos ja aprendidos.
+            if "decision" not in last_ensemble:
+                votes_even = sum(1 for item in modules if item["ready"] and item.get("vote") == "EVEN")
+                votes_odd = sum(1 for item in modules if item["ready"] and item.get("vote") == "ODD")
+                votes_neutral = sum(1 for item in modules if item["ready"] and item.get("vote") not in ("EVEN", "ODD"))
+                decision = (
+                    "EVEN" if votes_even >= MAJORITY_VOTES_REQUIRED
+                    else "ODD" if votes_odd >= MAJORITY_VOTES_REQUIRED
+                    else "WAIT"
+                )
+                last_ensemble = {
+                    **last_ensemble,
+                    "decision": decision,
+                    "votes_even": votes_even,
+                    "votes_odd": votes_odd,
+                    "votes_neutral": votes_neutral,
+                    "votes_required": MAJORITY_VOTES_REQUIRED,
+                    "vote_agreement": max(votes_even, votes_odd) / max(1, sum(1 for item in modules if item["ready"])),
+                    "decision_probability": (
+                        float(last_ensemble.get("p_even", 0.5)) if decision == "EVEN"
+                        else float(last_ensemble.get("p_odd", 0.5)) if decision == "ODD"
+                        else None
+                    ),
+                }
+            if previous is not None:
+                previous = {
+                    **previous,
+                    "ensemble": last_ensemble,
+                    "eligible_for_demo_trade": False,
+                    "trade_block_reason": "Estado restaurado: aguardando o próximo tick para validar a votação por maioria.",
                 }
 
             return {
@@ -1842,7 +1922,10 @@ async def health() -> JSONResponse:
             "status": "ok",
             "app": "Deriv Even/Odd AI",
             "mode": "demo-only",
-            "neural_engine": "multi-window-specialized-mlp-v3-correlation-aware",
+            "neural_engine": "multi-window-specialized-mlp-v3-majority-vote",
+            "trade_direction": "equal-weight-majority-vote-of-six-networks",
+            "majority_votes_required": MAJORITY_VOTES_REQUIRED,
+            "decision_policy_version": DECISION_POLICY_VERSION,
             "windows": list(WINDOWS),
             "architecture_version": ARCHITECTURE_VERSION,
             "feature_count": FEATURE_COUNT,
