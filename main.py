@@ -55,14 +55,16 @@ WINDOWS: tuple[int, ...] = (10, 25, 50, 75, 100, 1000)
 SYMBOLS = {"R_10", "R_25", "R_50", "R_75", "R_100"}
 FEATURE_COUNT = 19
 HIDDEN_UNITS = 8
-MIN_EVALUATIONS = 10
+MIN_EVALUATIONS = 250
 MAJORITY_VOTES_REQUIRED = 4
 DECISION_POLICY_VERSION = 2
-ROLLING_SIZE = 10
-MIN_CORRELATION_SAMPLES = 10
+ROLLING_SIZE = 250
+MIN_CORRELATION_SAMPLES = 100
+CORRELATION_REFRESH_EVERY = 10
 ARCHITECTURE_VERSION = 3
 MAX_CLIENTS = 64
 MAX_TICKS_PER_SEED = 1000
+MAX_TICK_BATCH = 30
 
 # Cada janela recebe escalas internas e hiperparametros próprios. As entradas
 # usam 19 dimensoes, com mascaras de caracteristicas especificas por janela.
@@ -185,6 +187,18 @@ class NeuralTickRequest(NeuralBase):
         if isinstance(value, bool):
             raise ValueError("Digito invalido.")
         return value
+
+
+class NeuralTickBatchRequest(NeuralBase):
+    seq_start: int = Field(strict=True, ge=1, le=2**63 - MAX_TICK_BATCH)
+    digits: list[StrictInt] = Field(min_length=1, max_length=MAX_TICK_BATCH)
+
+    @field_validator("digits")
+    @classmethod
+    def validate_digits(cls, values: list[int]) -> list[int]:
+        if any(isinstance(v, bool) or not isinstance(v, int) or not 0 <= v <= 9 for v in values):
+            raise ValueError("O lote deve conter somente dígitos inteiros de 0 a 9.")
+        return values
 
 
 class NeuralStateRequest(NeuralBase):
@@ -834,6 +848,7 @@ class NeuralSession:
         self.ensemble_rolling: deque[dict[str, Any]] = deque(maxlen=ROLLING_SIZE)
         self._correlation_cache: dict[str, Any] = _matrix_report([])
         self._correlation_dirty = True
+        self._correlation_last_refresh_n = -1
         self.ensemble_pending: dict[str, Any] | None = None
         self.tick_gaps = 0
         self.math_errors = 0
@@ -1036,8 +1051,16 @@ class NeuralSession:
         }
 
     def correlation_report(self) -> dict[str, Any]:
-        if self._correlation_dirty:
+        # A matriz é diagnóstica e também ajusta parcialmente os pesos do ensemble.
+        # Recalculá-la em todo tick adiciona trabalho desnecessário ao caminho da ordem.
+        # O cache é renovado a cada 10 resultados avaliados, mantendo a tendência atual.
+        refresh_due = (
+            self._correlation_last_refresh_n < 0
+            or self.ensemble_n - self._correlation_last_refresh_n >= CORRELATION_REFRESH_EVERY
+        )
+        if self._correlation_dirty and refresh_due:
             self._correlation_cache = _matrix_report(list(self.ensemble_rolling)[-ROLLING_SIZE:])
+            self._correlation_last_refresh_n = self.ensemble_n
             self._correlation_dirty = False
         return self._correlation_cache
 
@@ -1470,7 +1493,7 @@ class NeuralRegistry:
                 candidate.parent.mkdir(parents=True, exist_ok=True)
                 connection = sqlite3.connect(str(candidate), timeout=15.0, check_same_thread=False)
                 connection.execute("PRAGMA journal_mode=WAL")
-                connection.execute("PRAGMA synchronous=FULL")
+                connection.execute("PRAGMA synchronous=NORMAL")
                 connection.execute("""
                     CREATE TABLE IF NOT EXISTS forecasts (
                         forecast_id TEXT PRIMARY KEY,
@@ -1516,7 +1539,7 @@ class NeuralRegistry:
     def persistence_status(self) -> dict[str, Any]:
         # O caminho /var/data so e considerado duravel quando o Render Disk esta
         # realmente montado; criar uma pasta comum nesse caminho nao e suficiente.
-        disk_mounted = os.path.ismount("/var/data") or os.getenv("NEURAL_PERSISTENT_STORAGE", "0").strip() == "1"
+        disk_mounted = os.path.ismount("/var/data")
         durable_path = str(self.state_path).startswith("/var/data") and str(self.db_path).startswith("/var/data")
         durable = bool(disk_mounted and durable_path and self.model_state_saved and self.prediction_db_saved)
         return {
@@ -1524,10 +1547,13 @@ class NeuralRegistry:
             "prediction_history_saved": self.prediction_db_saved,
             "durable_across_redeploys": durable,
             "needs_render_disk": not durable,
+            "disk_mounted": disk_mounted,
+            "state_path": str(self.state_path),
+            "database_path": str(self.db_path),
             "message": (
-                "Previsoes e estado neural salvos no armazenamento persistente configurado."
+                "Previsoes e estado neural salvos no Render Disk montado em /var/data."
                 if durable else
-                "Salvamento automatico ativo, mas a preservacao apos reinicializacao/deploy exige Render Disk em /var/data e NEURAL_PERSISTENT_STORAGE=1."
+                "Salvamento automatico ativo nesta instancia, mas sem confirmacao de Render Disk montado em /var/data; os dados podem ser perdidos em reinicializacoes/deploys."
             ),
         }
 
@@ -1931,6 +1957,9 @@ async def health() -> JSONResponse:
             "feature_count": FEATURE_COUNT,
             "correlation_minimum_samples": MIN_CORRELATION_SAMPLES,
             "minimum_evaluations": MIN_EVALUATIONS,
+            "correlation_refresh_every": CORRELATION_REFRESH_EVERY,
+            "state_save_interval_ticks": 10,
+            "max_tick_batch": MAX_TICK_BATCH,
             "prediction_storage": NEURAL.persistence_status(),
         },
         headers={"Cache-Control": "no-store"},
@@ -2026,6 +2055,7 @@ async def neural_seed(payload: NeuralSeedRequest) -> JSONResponse:
 @app.post("/api/neural/tick")
 async def neural_tick(payload: NeuralTickRequest) -> JSONResponse:
     """Recebe um novo digito, atualiza o modelo e persiste previsao/resultado."""
+    request_started = time.perf_counter()
     with NEURAL.lock:
         session = NEURAL.get(payload.client_id, payload.symbol)
         try:
@@ -2045,17 +2075,80 @@ async def neural_tick(payload: NeuralTickRequest) -> JSONResponse:
                 result.get("resolved_forecast"),
                 result.get("new_forecast"),
             )
-        # Estado dos pesos e metricas e salvo em cada tick; previsoes sao gravadas
-        # em SQLite com commit em cada evento, sem depender do proximo lote de 10 ticks.
-        NEURAL.save_if_needed(force=True)
+        # O histórico de previsões/resultados continua sendo confirmado no SQLite
+        # em cada tick. O JSON completo dos pesos é gravado em lotes de 10 ticks,
+        # evitando serializar todas as sessões no caminho crítico de cada operação.
+        NEURAL.save_if_needed()
         persistence = NEURAL.persistence_status()
-        result["correlation"] = NEURAL.get(payload.client_id, payload.symbol).correlation_report()
+        # process_tick já inclui o relatório de correlação em cache; não o consulta de novo.
         result["persistence"] = persistence
+        result["server_processing_ms"] = round((time.perf_counter() - request_started) * 1000.0, 2)
         if not result.get("duplicate") and not (
             persistence.get("prediction_history_saved") and persistence.get("model_state_saved")
         ):
             result["eligible_for_demo_trade"] = False
             result["trade_block_reason"] = "Salvamento das previsoes/estado neural falhou; operacao bloqueada ate restabelecer a persistencia."
+        return JSONResponse(content=result, headers={"Cache-Control": "no-store"})
+
+
+@app.post("/api/neural/tick_batch")
+async def neural_tick_batch(payload: NeuralTickBatchRequest) -> JSONResponse:
+    """Processa um lote ordenado de ticks numa única ida e volta HTTP."""
+    request_started = time.perf_counter()
+    with NEURAL.lock:
+        session = NEURAL.get(payload.client_id, payload.symbol)
+        result: dict[str, Any] | None = None
+        batch_events: list[dict[str, Any]] = []
+        for offset, digit in enumerate(payload.digits):
+            seq = payload.seq_start + offset
+            try:
+                tick_result = session.process_tick(seq, int(digit))
+            except ValueError as exc:
+                raise HTTPException(status_code=409, detail=str(exc)) from exc
+            except (ArithmeticError, OverflowError) as exc:
+                NEURAL.save_if_needed(force=True)
+                raise HTTPException(
+                    status_code=503,
+                    detail="Neural Math Guardian bloqueou o cálculo. Nenhum sinal de operação foi autorizado.",
+                ) from exc
+
+            if tick_result.get("duplicate"):
+                # Lotes sempre começam no próximo número de sequência do cliente.
+                # Uma duplicação no meio do lote sinaliza dessincronização e não é ignorada.
+                if len(payload.digits) == 1 and offset == 0:
+                    result = tick_result
+                    break
+                raise HTTPException(status_code=409, detail="Lote duplicado ou fora de sincronismo. Reenvie o histórico.")
+
+            resolved_event = tick_result.get("resolved_forecast")
+            created_event = tick_result.get("new_forecast")
+            NEURAL._write_prediction_events(
+                payload.client_id,
+                payload.symbol,
+                resolved_event,
+                created_event,
+            )
+            if resolved_event:
+                batch_events.append({"kind": "resolved", "forecast": resolved_event})
+            if created_event:
+                batch_events.append({"kind": "created", "forecast": created_event})
+            NEURAL.save_if_needed()
+            result = tick_result
+
+        if result is None:
+            raise HTTPException(status_code=503, detail="O lote não produziu uma previsão válida.")
+
+        persistence = NEURAL.persistence_status()
+        result["persistence"] = persistence
+        result["batch_size"] = len(payload.digits)
+        result["batch_seq_start"] = payload.seq_start
+        result["batch_events"] = batch_events
+        result["server_processing_ms"] = round((time.perf_counter() - request_started) * 1000.0, 2)
+        if not result.get("duplicate") and not (
+            persistence.get("prediction_history_saved") and persistence.get("model_state_saved")
+        ):
+            result["eligible_for_demo_trade"] = False
+            result["trade_block_reason"] = "Salvamento das previsões/estado neural falhou; operação bloqueada até restabelecer a persistência."
         return JSONResponse(content=result, headers={"Cache-Control": "no-store"})
 
 
