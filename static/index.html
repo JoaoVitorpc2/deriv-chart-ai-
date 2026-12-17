@@ -190,9 +190,9 @@
           <div class="field"><label for="stake">Stake base (operação inicial)</label><input id="stake" type="number" min="0.35" step="0.01" value="0.35" inputmode="decimal"></div>
           <div class="field"><label for="martingaleMultiplier">Multiplicador após derrota</label><input id="martingaleMultiplier" type="text" value="2,20x" readonly aria-readonly="true"></div>
           <div class="field"><label for="maxLoss">Limite de perda da sessão</label><input id="maxLoss" type="number" min="0.35" step="0.01" value="1.05" inputmode="decimal"></div>
-          <div class="field"><label for="minEdge">Margem acima do ponto de equilíbrio</label><select id="minEdge"><option value="0.01">1%</option><option value="0.02">2%</option><option value="0.025" selected>2,5%</option><option value="0.04">4%</option></select></div>
+          <div class="field"><label for="minEdge">Margem de consenso acima do ponto de equilíbrio</label><select id="minEdge"><option value="0.01">1%</option><option value="0.02">2%</option><option value="0.025" selected>2,5%</option><option value="0.04">4%</option></select></div>
         </div>
-        <p class="hint">Quantidade de operações sem limite fixo. Martingale de 2,20x após cada derrota, com até dois aumentos; após uma vitória, volta à stake base. Uma operação aberta por vez. O limite de perda da sessão e a pausa após três derrotas consecutivas continuam ativos.</p>
+        <p class="hint">A direção é decidida por pelo menos 4/6 votos. Na validação do payout, o código compara a fração de votos a favor com o ponto de equilíbrio + margem; a probabilidade ponderada exibida nas barras não bloqueia mais a direção. A fração de votos é um índice de concordância entre redes, não uma taxa real ou comprovada de acerto. Quantidade de operações sem limite fixo. Martingale de 2,20x após cada derrota, com até dois aumentos; após uma vitória, volta à stake base. Uma operação aberta por vez. O limite de perda da sessão e a pausa após três derrotas consecutivas continuam ativos.</p>
       </section>
 
       <section class="card">
@@ -497,7 +497,9 @@
     $('signalMain').className='signal-main '+(decision==='EVEN'?'even':decision==='ODD'?'odd':'wait');
     $('confidence').textContent=`Votos: PAR ${votesEven}/6 · ÍMPAR ${votesOdd}/6 · neutros ${votesNeutral} | Prob. ponderada: PAR ${evenPct.replace('.',',')}% / ÍMPAR ${oddPct.replace('.',',')}%`;
     if(eligible){
-      $('signalNote').textContent='Direção definida por votação igualitária (mínimo 4/6). As barras mostram a probabilidade ponderada; a compra ainda depende do payout, da margem configurada e das proteções de risco da DEMO.';
+      $('signalNote').textContent=state.mode==='demo'&&!state.auto
+        ?'Maioria aprovada (mínimo 4/6). Para enviar ordens, ative “Operar automaticamente na DEMO”. A validação usa a concordância dos votos contra o payout + margem; as barras ponderadas são apenas informativas.'
+        :'Maioria aprovada (mínimo 4/6). A validação do payout usa a concordância dos votos contra o ponto de equilíbrio + margem; a probabilidade ponderada das barras não bloqueia a direção. Concordância não é taxa real de acerto.';
     }else if(neural&&neural.trade_block_reason){
       $('signalNote').textContent=neural.trade_block_reason+` (${samples}/${minimum} previsões avaliadas).`;
     }else if(decision==='WAIT'){
@@ -1039,13 +1041,14 @@
     const step=Number(state.session.martingaleStep)||0;
     if(step>MAX_MARTINGALE_LEVELS){pauseBot('Limite de níveis do martingale atingido.');return;}
     const type=pred.decision==='EVEN'?'DIGITEVEN':'DIGITODD';
-    const prob=pred.decision==='EVEN'?pred.pEven:1-pred.pEven;
+    const votesFor=pred.decision==='EVEN'?Number(pred.votesEven||0):Number(pred.votesOdd||0);
+    if(votesFor<4){addLog('Ordem não enviada: a maioria atual não alcança 4/6 votos.');return;}
     const baseStake=getBaseStake();
     const amount=getNextStake();
     if(!Number.isFinite(baseStake)||baseStake<.35||!Number.isFinite(amount)||amount<.35){pauseBot('Stake inválida. Use uma stake base de pelo menos 0,35.');return;}
-    state.pendingProposal={type,prob,amount,baseStake,martingaleStep:step,symbol:state.symbol,tick:state.tickCount};
+    state.pendingProposal={type,votesFor,amount,baseStake,martingaleStep:step,symbol:state.symbol,tick:state.tickCount};
     state.lastTradeTick=state.tickCount;
-    addLog(`Solicitando ${type==='DIGITEVEN'?'PAR':'ÍMPAR'}: stake ${amount.toFixed(2)} ${state.currency} · martingale ${step}/${MAX_MARTINGALE_LEVELS}.`);
+    addLog(`Solicitando ${type==='DIGITEVEN'?'PAR':'ÍMPAR'}: maioria ${votesFor}/6 · stake ${amount.toFixed(2)} ${state.currency} · martingale ${step}/${MAX_MARTINGALE_LEVELS}.`);
     send({proposal:1,amount,basis:'stake',contract_type:type,currency:state.currency,duration:1,duration_unit:'t',underlying_symbol:state.symbol,req_id:nextId()});
   }
   function handleProposal(data){
@@ -1064,15 +1067,20 @@
     const current=state.lastPrediction;
     if(!current){addLog('Sem previsão atualizada; proposta descartada.');return;}
     const currentType=current.decision==='EVEN'?'DIGITEVEN':current.decision==='ODD'?'DIGITODD':null;
-    const currentProb=current.decision==='EVEN'?current.pEven:current.decision==='ODD'?1-current.pEven:0;
-    if(!currentType||currentType!==pending.type){
+    const currentVotes=current.decision==='EVEN'?Number(current.votesEven||0):current.decision==='ODD'?Number(current.votesOdd||0):0;
+    if(!currentType||currentType!==pending.type||currentVotes<4){
       addLog('A maioria mudou ou deixou de existir enquanto a Deriv respondia; compra cancelada.');return;
     }
     const ask=Number(p.ask_price),payout=Number(p.payout),breakEven=ask>0&&payout>0?ask/payout:1;
-    if(!Number.isFinite(ask)||!Number.isFinite(payout)||!p.id){addLog('Proposta da Deriv incompleta; operação cancelada.','warn');return;}
+    if(!Number.isFinite(ask)||!Number.isFinite(payout)||!p.id||payout<=0){addLog('Proposta da Deriv incompleta; operação cancelada.','warn');return;}
+    // A direção da ordem vem da votação. Para não contradizer a votação com
+    // a probabilidade ponderada (que pode ficar em 50/50 apesar de 5/6 votos),
+    // a validação operacional usa apenas a fração de redes que votou nesse lado.
+    // Isso é concordância entre modelos, NÃO uma probabilidade real de vitória.
+    const voteAgreement=currentVotes/6;
     const required=breakEven+Number($('minEdge').value);
-    if(currentProb<required){
-      addLog(`Sem vantagem: previsão ${(currentProb*100).toFixed(1)}%, ponto de equilíbrio + margem ${(required*100).toFixed(1)}%.`);
+    if(voteAgreement+1e-12<required){
+      addLog(`Consenso insuficiente para o payout: ${currentVotes}/6 (${(voteAgreement*100).toFixed(1)}%), exigido pelo ponto de equilíbrio + margem ${(required*100).toFixed(1)}%.`);
       return;
     }
     if(pending.martingaleStep!==(Number(state.session.martingaleStep)||0)){
