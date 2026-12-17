@@ -156,6 +156,7 @@
           <div class="metric"><b>1000 ticks</b><small>Aguardando conexão neural</small></div>
         </div>
         <div id="neuralGuardian" class="notice warning">Neural Math Guardian: aguardando dados do servidor.</div>
+        <p class="hint" id="neuralLatency">Latência do motor: aguardando a primeira resposta.</p>
         <p class="hint">Cada janela utiliza escalas e hiperparâmetros próprios. Os pesos do ensemble consideram desempenho recente, contribuição incremental e redundância observada.</p>
       </section>
 
@@ -262,9 +263,10 @@
     manualDisconnect:false, lastTickAt:0, demoAuth:null,
     martingaleStorageKey:null, pendingBuyMeta:null, activeContractMeta:null,
     contractSubscriptionId:null, settledContractIds:new Set(),
-    neuralClientId:null, neuralSeq:0, neuralQueue:Promise.resolve(), neuralResult:null,
+    neuralClientId:null, neuralSeq:0, neuralQueue:Promise.resolve(), neuralPendingDigits:[], neuralResult:null,
     neuralGeneration:0, neuralBlocked:false, savedForecasts:[], forecastTotal:0,
-    persistenceStatus:null, requireBrierImprovement:true, localBrierPolicyAvailable:false
+    persistenceStatus:null, requireBrierImprovement:true, localBrierPolicyAvailable:false,
+    lastCorrelationRenderSeq:null
   };
   const STORE_KEY='derivEvenOddAI_v1';
   let store={learners:{}};
@@ -592,6 +594,7 @@
       container.innerHTML=[10,25,50,75,100,1000].map(w=>`<div class="metric"><b>${w} ticks</b><small>Aguardando dados</small></div>`).join('');
       $('neuralGuardian').textContent='Neural Math Guardian: aguardando resposta do servidor.';
       $('neuralGuardian').className='notice warning';
+      state.lastCorrelationRenderSeq=null;
       renderCorrelationDiagnostics(null);
       return;
     }
@@ -618,7 +621,15 @@
       ?`Neural Math Guardian: OK · valores finitos · dimensões válidas · probabilidades normalizadas · lacunas: ${guard.tick_gaps||0}`
       :`Neural Math Guardian: BLOQUEIO · lacunas: ${guard.tick_gaps||0} · erros: ${guard.errors||0}`;
     $('neuralGuardian').className='notice '+(ok?'':'warning');
-    renderCorrelationDiagnostics(result.correlation, result.architecture_migrated===true);
+    const correlationSeq=Number(result.seq||0);
+    if(result.correlation && (
+      state.lastCorrelationRenderSeq===null ||
+      correlationSeq===0 ||
+      correlationSeq-state.lastCorrelationRenderSeq>=10
+    )){
+      renderCorrelationDiagnostics(result.correlation, result.architecture_migrated===true);
+      state.lastCorrelationRenderSeq=correlationSeq;
+    }
   }
 
   function renderNeuralStats(result){
@@ -772,15 +783,22 @@
   }
 
   function updateSavedForecastsFromTick(result){
-    if(result.resolved_forecast){
-      const resolved=result.resolved_forecast;
-      const index=state.savedForecasts.findIndex(x=>x.forecast_id===resolved.forecast_id);
-      if(index>=0)state.savedForecasts[index]={...state.savedForecasts[index],...resolved};
-      else state.savedForecasts.unshift(resolved);
-    }
-    if(result.new_forecast&&!state.savedForecasts.some(x=>x.forecast_id===result.new_forecast.forecast_id)){
-      state.savedForecasts.unshift(result.new_forecast);
-      state.forecastTotal+=1;
+    const events=Array.isArray(result.batch_events)
+      ?result.batch_events
+      :[
+        ...(result.resolved_forecast?[{kind:'resolved',forecast:result.resolved_forecast}]:[]),
+        ...(result.new_forecast?[{kind:'created',forecast:result.new_forecast}]:[])
+      ];
+    for(const event of events){
+      const forecast=event?.forecast;
+      if(!forecast?.forecast_id)continue;
+      const index=state.savedForecasts.findIndex(x=>x.forecast_id===forecast.forecast_id);
+      if(index>=0){
+        state.savedForecasts[index]={...state.savedForecasts[index],...forecast};
+      }else{
+        state.savedForecasts.unshift(forecast);
+        if(event.kind==='created'||event.kind==='resolved')state.forecastTotal+=1;
+      }
     }
     state.savedForecasts=state.savedForecasts.slice(0,500);
     renderSavedForecasts(state.savedForecasts,state.forecastTotal,result.persistence||state.persistenceStatus);
@@ -812,7 +830,7 @@
 
   function seedNeuralHistory(digits){
     const symbol=state.symbol, generation=state.neuralGeneration, snapshot=digits.slice(-1000);
-    state.neuralSeq=0;state.neuralBlocked=true;
+    state.neuralSeq=0;state.neuralBlocked=true;state.neuralPendingDigits=[];
     state.neuralQueue=state.neuralQueue.then(async()=>{
       if(generation!==state.neuralGeneration||symbol!==state.symbol)return;
       const result=await apiPost('/api/neural/seed',{client_id:state.neuralClientId,symbol,digits:snapshot});
@@ -856,34 +874,50 @@
 
   function queueNeuralTick(digit){
     const symbol=state.symbol, generation=state.neuralGeneration;
+    state.neuralPendingDigits.push(digit);
     state.neuralQueue=state.neuralQueue.then(async()=>{
       if(generation!==state.neuralGeneration||symbol!==state.symbol||state.neuralBlocked)return;
-      const seq=state.neuralSeq+1;
-      const result=await apiPost('/api/neural/tick',{client_id:state.neuralClientId,symbol,seq,digit});
-      if(generation!==state.neuralGeneration||symbol!==state.symbol)return;
-      if(result.duplicate){
-        state.neuralBlocked=true;state.auto=false;$('autoTrade').checked=false;
-        addLog('Resposta duplicada do motor neural. Negociação bloqueada até sincronizar novamente.','warn');return;
-      }
-      state.neuralSeq=seq;
-      state.neuralResult=result;
-      state.lastPrediction={
-        pEven:Number(result.ensemble.p_even),
-        decision:result.ensemble.decision||'WAIT',
-        votesEven:Number(result.ensemble.votes_even||0),
-        votesOdd:Number(result.ensemble.votes_odd||0),
-        votesNeutral:Number(result.ensemble.votes_neutral||0),
-        samples:Number(result.forecast_count||0),
-        eligible:Boolean(result.eligible_for_demo_trade)
-      };
-      updateSavedForecastsFromTick(result);
-      renderNeuralStats(result);renderNeuralModules(result);updatePredictionUI(state.lastPrediction);
-      if(state.auto&&state.mode==='demo'&&!state.paused&&result.eligible_for_demo_trade){
-        maybeRequestTrade(state.lastPrediction);
+      while(state.neuralPendingDigits.length){
+        const batch=state.neuralPendingDigits.splice(0,30);
+        const seqStart=state.neuralSeq+1;
+        const requestStarted=performance.now();
+        const result=batch.length===1
+          ?await apiPost('/api/neural/tick',{client_id:state.neuralClientId,symbol,seq:seqStart,digit:batch[0]})
+          :await apiPost('/api/neural/tick_batch',{client_id:state.neuralClientId,symbol,seq_start:seqStart,digits:batch});
+        const roundTripMs=performance.now()-requestStarted;
+        const serverMs=Number(result.server_processing_ms);
+        $('neuralLatency').textContent=Number.isFinite(serverMs)
+          ?`Servidor: ${serverMs.toFixed(1)} ms · ida e volta navegador–Render: ${roundTripMs.toFixed(0)} ms · lote: ${batch.length}`
+          :`Ida e volta navegador–Render: ${roundTripMs.toFixed(0)} ms · lote: ${batch.length}`;
+        if(generation!==state.neuralGeneration||symbol!==state.symbol)return;
+        if(result.duplicate){
+          state.neuralBlocked=true;state.auto=false;$('autoTrade').checked=false;
+          state.neuralPendingDigits=[];
+          addLog('Resposta duplicada do motor neural. Negociação bloqueada até sincronizar novamente.','warn');return;
+        }
+        state.neuralSeq=seqStart+batch.length-1;
+        state.neuralResult=result;
+        state.lastPrediction={
+          pEven:Number(result.ensemble.p_even),
+          decision:result.ensemble.decision||'WAIT',
+          votesEven:Number(result.ensemble.votes_even||0),
+          votesOdd:Number(result.ensemble.votes_odd||0),
+          votesNeutral:Number(result.ensemble.votes_neutral||0),
+          samples:Number(result.forecast_count||0),
+          eligible:Boolean(result.eligible_for_demo_trade)
+        };
+        updateSavedForecastsFromTick(result);
+        renderNeuralStats(result);renderNeuralModules(result);updatePredictionUI(state.lastPrediction);
+        // Só o estado mais recente do lote pode gerar uma ordem; sinais antigos
+        // acumulados durante a latência nunca são executados atrasados.
+        if(state.auto&&state.mode==='demo'&&!state.paused&&result.eligible_for_demo_trade){
+          maybeRequestTrade(state.lastPrediction);
+        }
       }
     }).catch(e=>{
       if(generation!==state.neuralGeneration)return;
       state.neuralBlocked=true;state.auto=false;$('autoTrade').checked=false;
+      state.neuralPendingDigits=[];
       addLog('Motor neural indisponível ou fora de sincronismo; operação bloqueada: '+e.message,'warn');
       $('neuralGuardian').textContent='Neural Math Guardian: sem resposta válida do servidor. Reconecte o fluxo para sincronizar.';
       $('neuralGuardian').className='notice warning';
@@ -930,7 +964,7 @@
     else addLog('A Deriv não retornou histórico para este ativo.','warn');
   }
   function requestFeed(){
-    state.neuralGeneration++;state.neuralBlocked=true;state.history=[];state.tickCount=0;state.subscriptionId=null;state.lastPrediction=null;state.neuralSeq=0;
+    state.neuralGeneration++;state.neuralBlocked=true;state.neuralPendingDigits=[];state.history=[];state.tickCount=0;state.subscriptionId=null;state.lastPrediction=null;state.neuralSeq=0;
     const sym=state.symbol;
     send({ticks_history:sym,count:1000,end:'latest',style:'ticks',req_id:nextId()});
     send({ticks:sym,subscribe:1,req_id:nextId()});
@@ -1035,7 +1069,9 @@
     const minSamples=Math.max(250,Number($('minSamples').value));
     if(!state.neuralResult||!state.neuralResult.eligible_for_demo_trade||Number(state.neuralResult.forecast_count||0)<minSamples)return;
     if(!pred||!['EVEN','ODD'].includes(pred.decision))return;
-    if(state.tickCount-state.lastTradeTick<5)return;
+    // Não há cooldown artificial de cinco ticks: a trava de uma operação aberta
+    // e a proposta pendente já impedem ordens simultâneas. Só bloqueia o mesmo tick.
+    if(state.tickCount<=state.lastTradeTick)return;
     if(state.session.pl<=-Math.abs(Number($('maxLoss').value))){pauseBot('Limite de perda da sessão atingido.');return;}
     if(state.session.lossStreak>=MAX_CONSECUTIVE_LOSSES){pauseBot('Limite de derrotas consecutivas atingido.');return;}
     const step=Number(state.session.martingaleStep)||0;
@@ -1156,7 +1192,7 @@
   }
   function switchSymbol(){
     if(state.activeContract||state.pendingProposal){addLog('Não altere o ativo enquanto houver operação ou proposta pendente.','warn');$('symbol').value=state.symbol;return;}
-    state.neuralGeneration++;state.neuralBlocked=true;state.symbol=$('symbol').value;state.learner=getLearner(state.symbol);state.history=[];state.tickCount=0;state.lastPrediction=null;state.neuralResult=null;state.neuralSeq=0;state.savedForecasts=[];state.forecastTotal=0;
+    state.neuralGeneration++;state.neuralBlocked=true;state.neuralPendingDigits=[];state.symbol=$('symbol').value;state.learner=getLearner(state.symbol);state.history=[];state.tickCount=0;state.lastPrediction=null;state.neuralResult=null;state.neuralSeq=0;state.savedForecasts=[];state.forecastTotal=0;
     state.localBrierPolicyAvailable=false;state.requireBrierImprovement=true;
     try{const localPolicy=localStorage.getItem(BRIER_POLICY_KEY+':'+state.symbol);if(localPolicy!==null){state.localBrierPolicyAvailable=true;state.requireBrierImprovement=localPolicy!=='false';}}catch(_){}
     $('brierRequirement').checked=state.requireBrierImprovement;
