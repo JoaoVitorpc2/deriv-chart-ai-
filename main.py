@@ -1,9 +1,9 @@
-"""Deriv Even/Odd AI - backend com ensemble neural multijanelas.
+"""Deriv Even/Odd AI - Neural V3 com seis redes especializadas e diagnóstico de correlação.
 
 Compatibilidade:
 - Mantem os endpoints /api/accounts e /api/otp usados pelo painel atual.
 - Serve a interface em /static/index.html.
-- Disponibiliza a API neural em /api/neural/seed, /tick, /state e /reset.
+- Disponibiliza a API neural em /api/neural/seed, /tick, /state, /settings, /forecasts e /reset.
 - O motor estatistico/neural e executado no servidor, sem negociar por conta propria.
 - As operacoes continuam sendo iniciadas pelo painel e devem permanecer em DEMO.
 
@@ -53,12 +53,26 @@ STATIC_DIR = APP_DIR / "static"
 
 WINDOWS: tuple[int, ...] = (10, 25, 50, 75, 100, 1000)
 SYMBOLS = {"R_10", "R_25", "R_50", "R_75", "R_100"}
-FEATURE_COUNT = 14
+FEATURE_COUNT = 19
 HIDDEN_UNITS = 8
 MIN_EVALUATIONS = 250
 ROLLING_SIZE = 250
+MIN_CORRELATION_SAMPLES = 100
+ARCHITECTURE_VERSION = 3
 MAX_CLIENTS = 64
 MAX_TICKS_PER_SEED = 1000
+
+# Cada janela recebe escalas internas e hiperparametros próprios. As entradas
+# usam 19 dimensoes, com mascaras de caracteristicas especificas por janela.
+# horizontes usados para construir as características são diferentes.
+WINDOW_PROFILES: dict[int, dict[str, Any]] = {
+    10: {"scales": (2, 5, 10), "features": (0, 1, 4, 7, 8, 9, 10, 13, 18), "name": "microestrutura e transições imediatas", "lr": 0.0090, "l2": 0.0008, "momentum": 0.76},
+    25: {"scales": (3, 10, 25), "features": (0, 1, 2, 4, 5, 7, 8, 9, 10, 12, 18), "name": "transições e sequências curtas", "lr": 0.0095, "l2": 0.0007, "momentum": 0.79},
+    50: {"scales": (5, 20, 50), "features": (0, 1, 2, 3, 4, 5, 6, 11, 12, 13, 14, 16, 17), "name": "estrutura intermediária e distribuição", "lr": 0.0100, "l2": 0.0006, "momentum": 0.82},
+    75: {"scales": (5, 25, 75), "features": (0, 2, 3, 5, 6, 10, 11, 12, 13, 16, 18), "name": "mudança de regime e dispersão", "lr": 0.0085, "l2": 0.0007, "momentum": 0.84},
+    100: {"scales": (10, 40, 100), "features": (0, 2, 3, 5, 6, 11, 12, 13, 14, 15, 16, 17, 18), "name": "estabilidade e distribuição ampla", "lr": 0.0080, "l2": 0.0008, "momentum": 0.86},
+    1000: {"scales": (25, 100, 1000), "features": (0, 3, 6, 11, 12, 13, 14, 15, 16, 17, 18), "name": "contexto histórico e regime longo", "lr": 0.0060, "l2": 0.0010, "momentum": 0.88},
+}
 
 APP_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 ACCOUNT_ID_PATTERN = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
@@ -83,7 +97,7 @@ if not STATIC_DIR.is_dir():
 
 app = FastAPI(
     title="Deriv Even/Odd AI",
-    version="2.0.0",
+    version="3.0.0",
     docs_url=None,
     redoc_url=None,
     openapi_url=None,
@@ -354,27 +368,228 @@ def _std(values: list[float], mean_value: float) -> float:
     return math.sqrt(max(0.0, variance))
 
 
+def _pearson(values_a: list[float], values_b: list[float]) -> float | None:
+    """Correlacao de Pearson; retorna None quando nao existe variacao suficiente."""
+    if len(values_a) != len(values_b) or len(values_a) < 3:
+        return None
+    mean_a = _mean(values_a)
+    mean_b = _mean(values_b)
+    centered_a = [v - mean_a for v in values_a]
+    centered_b = [v - mean_b for v in values_b]
+    sum_a = math.fsum(v * v for v in centered_a)
+    sum_b = math.fsum(v * v for v in centered_b)
+    if sum_a <= 1e-15 or sum_b <= 1e-15:
+        return None
+    covariance = math.fsum(a * b for a, b in zip(centered_a, centered_b))
+    value = covariance / math.sqrt(sum_a * sum_b)
+    if not math.isfinite(value):
+        return None
+    return max(-1.0, min(1.0, value))
+
+
+def _matrix_report(rows: list[dict[str, Any]]) -> dict[str, Any]:
+    """Calcula diagnosticos pareados a partir de previsoes já resolvidas."""
+    complete: list[dict[str, Any]] = []
+    for row in rows:
+        modules = row.get("modules")
+        actual = row.get("actual_parity")
+        if not isinstance(modules, list) or actual not in ("EVEN", "ODD"):
+            continue
+        by_window: dict[int, dict[str, Any]] = {}
+        for item in modules:
+            if not isinstance(item, dict):
+                continue
+            try:
+                window = int(item.get("window"))
+                probability = float(item.get("p_even"))
+                weight = float(item.get("ensemble_weight", 0.0))
+            except (TypeError, ValueError):
+                continue
+            if window in WINDOWS and math.isfinite(probability) and 0.0 <= probability <= 1.0 and math.isfinite(weight) and weight >= 0:
+                by_window[window] = {"p_even": probability, "weight": weight}
+        if all(window in by_window for window in WINDOWS):
+            complete.append({
+                "modules": by_window,
+                "actual": 1 if actual == "EVEN" else 0,
+                "ensemble_p_even": float(row.get("p_even", 0.5)),
+            })
+
+    sample_count = len(complete)
+    probability_vectors = {
+        window: [item["modules"][window]["p_even"] for item in complete]
+        for window in WINDOWS
+    }
+    signal_vectors = {
+        window: [1.0 if value >= 0.5 else 0.0 for value in probability_vectors[window]]
+        for window in WINDOWS
+    }
+    error_vectors = {
+        window: [1.0 if int(signal) != item["actual"] else 0.0
+                 for signal, item in zip(signal_vectors[window], complete)]
+        for window in WINDOWS
+    }
+
+    def build_matrix(vectors: dict[int, list[float]], mode: str) -> list[dict[str, Any]]:
+        output: list[dict[str, Any]] = []
+        for left in WINDOWS:
+            values: list[float | None] = []
+            for right in WINDOWS:
+                a = vectors[left]
+                b = vectors[right]
+                if sample_count == 0:
+                    value = None
+                elif mode == "agreement":
+                    value = _mean([1.0 if x == y else 0.0 for x, y in zip(a, b)])
+                else:
+                    value = _pearson(a, b)
+                    if left == right and value is None and sample_count >= 3:
+                        value = 1.0 if _std(a, _mean(a)) <= 1e-15 else 1.0
+                values.append(value)
+            output.append({"window": left, "values": values})
+        return output
+
+    probability_corr = build_matrix(probability_vectors, "pearson")
+    signal_agreement = build_matrix(signal_vectors, "agreement")
+    error_corr = build_matrix(error_vectors, "pearson")
+    # Co-erro e uma estatistica conjunta: P(rede A erra E rede B erra).
+    co_error = []
+    for left in WINDOWS:
+        values = []
+        for right in WINDOWS:
+            if sample_count:
+                values.append(_mean([x * y for x, y in zip(error_vectors[left], error_vectors[right])]))
+            else:
+                values.append(None)
+        co_error.append({"window": left, "values": values})
+
+    module_metrics: list[dict[str, Any]] = []
+    if sample_count:
+        full_brier_values = [(item["ensemble_p_even"] - item["actual"]) ** 2 for item in complete]
+        full_hit_values = [1.0 if ((item["ensemble_p_even"] >= 0.5) == (item["actual"] == 1)) else 0.0 for item in complete]
+        full_brier = _mean(full_brier_values)
+        full_accuracy = _mean(full_hit_values)
+        for window in WINDOWS:
+            probabilities = probability_vectors[window]
+            errors = error_vectors[window]
+            module_brier = _mean([(p - item["actual"]) ** 2 for p, item in zip(probabilities, complete)])
+            module_accuracy = 1.0 - _mean(errors)
+            loo_briers: list[float] = []
+            loo_hits: list[float] = []
+            for item in complete:
+                other_items = [item["modules"][w] for w in WINDOWS if w != window]
+                weight_total = math.fsum(max(0.0, x["weight"]) for x in other_items)
+                if weight_total <= 1e-12:
+                    leave_one_out_p = _mean([x["p_even"] for x in other_items])
+                else:
+                    leave_one_out_p = math.fsum(x["p_even"] * max(0.0, x["weight"]) for x in other_items) / weight_total
+                loo_briers.append((leave_one_out_p - item["actual"]) ** 2)
+                loo_hits.append(1.0 if ((leave_one_out_p >= 0.5) == (item["actual"] == 1)) else 0.0)
+            pair_corr = [
+                abs(probability_corr[WINDOWS.index(window)]["values"][j])
+                for j, other in enumerate(WINDOWS)
+                if other != window and probability_corr[WINDOWS.index(window)]["values"][j] is not None
+            ]
+            contribution_delta = _mean(loo_briers) - full_brier
+            accuracy_delta = full_accuracy - _mean(loo_hits)
+            module_metrics.append({
+                "window": window,
+                "accuracy": module_accuracy,
+                "brier": module_brier,
+                "samples": sample_count,
+                "average_abs_probability_correlation": _mean(pair_corr) if pair_corr else None,
+                "average_positive_probability_correlation": _mean([
+                    max(0.0, float(probability_corr[WINDOWS.index(window)]["values"][j]))
+                    for j, other in enumerate(WINDOWS)
+                    if other != window and probability_corr[WINDOWS.index(window)]["values"][j] is not None
+                ]) if pair_corr else None,
+                "average_negative_probability_correlation": _mean([
+                    abs(min(0.0, float(probability_corr[WINDOWS.index(window)]["values"][j])))
+                    for j, other in enumerate(WINDOWS)
+                    if other != window and probability_corr[WINDOWS.index(window)]["values"][j] is not None
+                ]) if pair_corr else None,
+                "leave_one_out_brier_delta": contribution_delta,
+                "leave_one_out_accuracy_delta": accuracy_delta,
+                "contribution": "helps" if contribution_delta > 1e-6 else "hurts" if contribution_delta < -1e-6 else "neutral",
+            })
+
+    off_diagonal_signed = [
+        float(row["values"][j])
+        for i, row in enumerate(probability_corr)
+        for j in range(len(WINDOWS))
+        if i != j and row["values"][j] is not None
+    ]
+    off_diagonal_abs = [abs(value) for value in off_diagonal_signed]
+    # Correlação positiva indica movimentos no mesmo sentido e possível
+    # redundância. Correlação negativa pode representar diversidade; não deve
+    # ser penalizada como se fosse duplicação de sinal.
+    off_diagonal_positive = [max(0.0, value) for value in off_diagonal_signed]
+    average_abs_corr = _mean(off_diagonal_abs) if off_diagonal_abs else None
+    off_diagonal_negative = [abs(value) for value in off_diagonal_signed if value < 0.0]
+    average_positive_corr = _mean(off_diagonal_positive) if off_diagonal_positive else None
+    average_negative_corr = _mean(off_diagonal_negative) if off_diagonal_negative else 0.0 if off_diagonal_signed else None
+    average_signed_corr = _mean(off_diagonal_signed) if off_diagonal_signed else None
+    status_label = "insufficient_samples"
+    interpretation = f"Aguardando {MIN_CORRELATION_SAMPLES} previsoes completas para estimar correlacoes estaveis."
+    if sample_count >= MIN_CORRELATION_SAMPLES:
+        if average_abs_corr is None:
+            status_label = "low_probability_variation"
+            interpretation = "As probabilidades variaram pouco; Pearson nao pode ser estimado com estabilidade."
+        elif (average_positive_corr or 0.0) >= 0.75:
+            status_label = "high_redundancy"
+            interpretation = "Redundancia positiva elevada: as probabilidades das janelas tendem a mover-se no mesmo sentido."
+        elif (average_positive_corr or 0.0) >= 0.40:
+            status_label = "moderate_redundancy"
+            interpretation = "Redundancia positiva moderada. Correlacoes negativas podem indicar previsoes complementares."
+        else:
+            status_label = "lower_redundancy"
+            interpretation = "Pouca redundancia positiva media; correlacao baixa nao prova independencia nem vantagem preditiva."
+    return {
+        "sample_count": sample_count,
+        "minimum_samples": MIN_CORRELATION_SAMPLES,
+        "ready": sample_count >= MIN_CORRELATION_SAMPLES,
+        "status": status_label,
+        "interpretation": interpretation,
+        "average_absolute_probability_correlation": average_abs_corr,
+        "average_positive_probability_correlation": average_positive_corr,
+        "average_negative_probability_correlation": average_negative_corr,
+        "average_signed_probability_correlation": average_signed_corr,
+        "probability_correlation": probability_corr,
+        "signal_agreement": signal_agreement,
+        "error_correlation": error_corr,
+        "co_error_rate": co_error,
+        "modules": module_metrics,
+    }
+
+
 def _feature_vector(history: list[int], expected_window: int) -> list[float]:
-    """Extrai 14 caracteristicas limitadas e numericamente estaveis."""
+    """Extrai 19 caracteristicas especializadas para o horizonte solicitado."""
     if len(history) < expected_window:
         raise ValueError("Historico insuficiente para esta janela.")
+    if expected_window not in WINDOW_PROFILES:
+        raise ValueError("Perfil de janela neural desconhecido.")
     data = history[-expected_window:]
     if any(not isinstance(d, int) or isinstance(d, bool) or not 0 <= d <= 9 for d in data):
         raise ArithmeticError("Historico contem digito invalido.")
 
     parity = [1.0 if d % 2 == 0 else -1.0 for d in data]
     n = len(data)
-    parity_mean = _mean(parity)
-    lag_values = [parity[-k] if n >= k else 0.0 for k in (1, 2, 3, 4)]
+    short_scale, medium_scale, long_scale = WINDOW_PROFILES[expected_window]["scales"]
+
+    def parity_mean(length: int) -> float:
+        return _mean(parity[-min(n, length):])
+
+    def transition_rate(length: int) -> float:
+        sample = parity[-min(n, length):]
+        return sum(1 for i in range(1, len(sample)) if sample[i] != sample[i - 1]) / max(1, len(sample) - 1)
+
+    lag_values = [parity[-k] if n >= k else 0.0 for k in (1, 2, 3)]
 
     run = 1
     while run < n and parity[-run - 1] == parity[-1]:
         run += 1
-    run_signed = (run / min(n, 20)) * parity[-1]
+    run_signed = (run / max(1, min(n, short_scale))) * parity[-1]
     run_signed = max(-1.0, min(1.0, run_signed))
 
-    transitions = sum(1 for i in range(1, n) if parity[i] != parity[i - 1])
-    transition_rate = transitions / max(1, n - 1)
     longest = 1
     current = 1
     for i in range(1, n):
@@ -383,12 +598,12 @@ def _feature_vector(history: list[int], expected_window: int) -> list[float]:
             longest = max(longest, current)
         else:
             current = 1
-    longest_run = min(1.0, longest / min(n, 20))
+    longest_run = min(1.0, longest / max(1, min(n, long_scale)))
 
     digits = [float(d) for d in data]
     d_mean = _mean(digits)
     d_std = _std(digits, d_mean)
-    mean_abs_delta = _mean([abs(digits[i] - digits[i - 1]) / 9.0 for i in range(1, n)])
+    deltas = [abs(digits[i] - digits[i - 1]) / 9.0 for i in range(1, n)]
 
     counts = [0] * 10
     for digit in data:
@@ -396,26 +611,47 @@ def _feature_vector(history: list[int], expected_window: int) -> list[float]:
     probabilities = [c / n for c in counts if c]
     entropy = -math.fsum(p * math.log(p) for p in probabilities) / math.log(10.0)
 
+    quarter = max(1, n // 4)
+    older = parity[:quarter]
+    newer = parity[-quarter:]
+    drift = _mean(newer) - _mean(older)
+    blocks = [parity[i:min(n, i + quarter)] for i in range(0, n, quarter)]
+    block_means = [_mean(block) for block in blocks if block]
+    block_dispersion = _std(block_means, _mean(block_means)) if block_means else 0.0
+    centered_left = parity[:-1]
+    centered_right = parity[1:]
+    auto_corr = _pearson(centered_left, centered_right)
+    if auto_corr is None:
+        auto_corr = 0.0
+
     features = [
         1.0,
-        max(-1.0, min(1.0, parity_mean)),
+        max(-1.0, min(1.0, parity_mean(short_scale))),
+        max(-1.0, min(1.0, parity_mean(medium_scale))),
+        max(-1.0, min(1.0, parity_mean(long_scale))),
+        max(0.0, min(1.0, transition_rate(short_scale))),
+        max(0.0, min(1.0, transition_rate(medium_scale))),
+        max(0.0, min(1.0, transition_rate(long_scale))),
         *lag_values,
         run_signed,
-        max(-1.0, min(1.0, 2.0 * transition_rate - 1.0)),
         longest_run,
+        max(-1.0, min(1.0, drift / 2.0)),
+        max(0.0, min(1.0, block_dispersion)),
         max(-1.0, min(1.0, (d_mean - 4.5) / 4.5)),
         max(0.0, min(1.0, d_std / 4.5)),
-        max(0.0, min(1.0, mean_abs_delta)),
         max(0.0, min(1.0, entropy)),
-        max(-1.0, min(1.0, (parity[-1] + parity[-2]) / 2.0 if n >= 2 else 0.0)),
+        max(0.0, min(1.0, _mean(deltas[-min(len(deltas), long_scale):]) if deltas else 0.0)),
+        max(-1.0, min(1.0, auto_corr)),
     ]
+    selected = set(WINDOW_PROFILES[expected_window]["features"])
+    features = [value if index in selected else 0.0 for index, value in enumerate(features)]
     if len(features) != FEATURE_COUNT or not all(math.isfinite(v) for v in features):
         raise ArithmeticError("Vetor de caracteristicas falhou na validacao matematica.")
     return features
 
 
 class OnlineMLP:
-    """MLP pequena (14 entradas, 8 neuronios ocultos, 1 saida sigmoide).
+    """MLP pequena (19 entradas mascaradas por perfil, 8 neuronios, 1 saida).
 
     Treinamento online prequential: a predicao e criada antes do tick seguinte;
     somente quando o resultado real chega e que os pesos sao atualizados.
@@ -423,6 +659,7 @@ class OnlineMLP:
 
     def __init__(self, window: int, seed_text: str) -> None:
         self.window = window
+        self.profile = WINDOW_PROFILES[window]
         seed = int.from_bytes(hashlib.sha256(seed_text.encode("utf-8")).digest()[:8], "big")
         rng = random.Random(seed)
         self.w1 = [[rng.uniform(-0.035, 0.035) for _ in range(FEATURE_COUNT)] for _ in range(HIDDEN_UNITS)]
@@ -441,7 +678,14 @@ class OnlineMLP:
     def _validate_parameters(self) -> None:
         if len(self.w1) != HIDDEN_UNITS or any(len(row) != FEATURE_COUNT for row in self.w1):
             raise ArithmeticError("Dimensoes invalidas na matriz de pesos da rede.")
-        if len(self.b1) != HIDDEN_UNITS or len(self.w2) != HIDDEN_UNITS:
+        if len(self.vw1) != HIDDEN_UNITS or any(len(row) != FEATURE_COUNT for row in self.vw1):
+            raise ArithmeticError("Dimensoes invalidas na matriz de momentum da rede.")
+        if (
+            len(self.b1) != HIDDEN_UNITS
+            or len(self.w2) != HIDDEN_UNITS
+            or len(self.vb1) != HIDDEN_UNITS
+            or len(self.vw2) != HIDDEN_UNITS
+        ):
             raise ArithmeticError("Dimensoes invalidas nos vetores da rede.")
         numeric_groups: list[Any] = [self.b1, self.w2, self.vb1, self.vw2]
         for group in numeric_groups:
@@ -493,9 +737,9 @@ class OnlineMLP:
         if not math.isfinite(norm):
             raise ArithmeticError("Gradiente nao finito.")
         clip_scale = min(1.0, 2.0 / max(norm, 1e-12))
-        lr = 0.012
-        momentum = 0.85
-        l2 = 0.0004
+        lr = float(self.profile["lr"])
+        momentum = float(self.profile["momentum"])
+        l2 = float(self.profile["l2"])
 
         # Momentum SGD com regularizacao L2 e limites defensivos.
         self.vb2 = momentum * self.vb2 + clip_scale * grad_b2
@@ -537,6 +781,8 @@ class OnlineMLP:
     def to_dict(self) -> dict[str, Any]:
         return {
             "window": self.window,
+            "architecture_version": ARCHITECTURE_VERSION,
+            "feature_count": FEATURE_COUNT,
             "w1": self.w1, "b1": self.b1, "w2": self.w2, "b2": self.b2,
             "vw1": self.vw1, "vb1": self.vb1, "vw2": self.vw2, "vb2": self.vb2,
             "n": self.n, "correct": self.correct,
@@ -545,6 +791,11 @@ class OnlineMLP:
 
     def load_dict(self, data: dict[str, Any]) -> None:
         # Validacao integral antes de aceitar um estado carregado do disco.
+        if (
+            int(data.get("feature_count", 0)) != FEATURE_COUNT
+            or int(data.get("architecture_version", 0)) != ARCHITECTURE_VERSION
+        ):
+            raise ArithmeticError("Arquitetura ou dimensao de caracteristicas mudou; modelo precisa migrar.")
         self.w1 = data["w1"]
         self.b1 = data["b1"]
         self.w2 = data["w2"]
@@ -572,13 +823,15 @@ class NeuralSession:
         self.symbol = symbol
         self.history: deque[int] = deque(maxlen=1000)
         self.models = {
-            window: OnlineMLP(window, f"{client_id}:{symbol}:{window}:v2")
+            window: OnlineMLP(window, f"{client_id}:{symbol}:{window}:v3-specialized")
             for window in WINDOWS
         }
         self.last_seq = 0
         self.ensemble_n = 0
         self.ensemble_correct = 0
-        self.ensemble_rolling: deque[dict[str, float]] = deque(maxlen=ROLLING_SIZE)
+        self.ensemble_rolling: deque[dict[str, Any]] = deque(maxlen=ROLLING_SIZE)
+        self._correlation_cache: dict[str, Any] = _matrix_report([])
+        self._correlation_dirty = True
         self.ensemble_pending: dict[str, Any] | None = None
         self.tick_gaps = 0
         self.math_errors = 0
@@ -586,6 +839,9 @@ class NeuralSession:
         self.require_brier_improvement = True
         self.brier_policy_initialized = False
         self.resync_count = 0
+        self.legacy_model_metrics: dict[str, Any] = {}
+        self.legacy_ensemble_metrics: dict[str, Any] = {}
+        self.architecture_migrated = False
         self.updated_at = time.time()
 
     def seed(self, digits: list[int]) -> dict[str, Any]:
@@ -624,6 +880,9 @@ class NeuralSession:
                     "window": window, "ready": False, "p_even": 0.5,
                     "p_odd": 0.5, "samples": model.n,
                     "accuracy": None, "brier": None, "ensemble_weight": 0.0,
+                    "specialization": WINDOW_PROFILES[window]["name"],
+                    "feature_scales": list(WINDOW_PROFILES[window]["scales"]),
+                    "legacy_metrics": self.legacy_model_metrics.get(str(window)),
                 })
                 model.pending = None
                 continue
@@ -643,34 +902,72 @@ class NeuralSession:
                 "p_even": p_even,
                 "p_odd": 1.0 - p_even,
                 "samples": model.n,
+                "recent_n": metrics["recent_n"],
+                # Campo padrao e sempre a metrica movel recente; acumulado fica separado.
                 "accuracy": metrics["accuracy"],
                 "brier": metrics["brier"],
+                "recent_accuracy": metrics["accuracy"],
+                "recent_brier": metrics["brier"],
+                "lifetime_accuracy": (model.correct / model.n) if model.n else None,
                 "ensemble_weight": 0.0,
+                "specialization": WINDOW_PROFILES[window]["name"],
+                "feature_scales": list(WINDOW_PROFILES[window]["scales"]),
+                "legacy_metrics": self.legacy_model_metrics.get(str(window)),
             })
         return outputs
 
-    @staticmethod
-    def _ensemble_weights(active: list[dict[str, Any]]) -> list[float]:
+    def _ensemble_weights(self, active: list[dict[str, Any]]) -> list[float]:
         if not active:
             return []
-        # Pesos adaptativos baseados no Brier recente, sem tratar janelas correlacionadas
-        # como votos independentes. Todos recebem peso minimo para evitar colapso.
-        scores: list[float] = []
+        # O peso combina skill individual, contribuicao leave-one-out e redundancia.
+        # Um modulo parecido com outro de melhor desempenho perde parte do peso.
+        report = self.correlation_report()
+        contributions = {int(x["window"]): x for x in report.get("modules", [])}
+        corr_rows = {int(x["window"]): x["values"] for x in report.get("probability_correlation", [])}
+        skill_by_window: dict[int, float] = {}
         for item in active:
             brier = item.get("brier")
-            recent_n = int(item.get("samples", 0))
+            recent_n = int(item.get("recent_n", 0))
             if brier is None or recent_n < 30:
-                scores.append(0.0)
+                skill_by_window[int(item["window"])] = 0.0
             else:
-                scores.append(max(-2.0, min(2.0, (0.25 - float(brier)) * 12.0)))
+                skill_by_window[int(item["window"])] = max(-2.0, min(2.0, (0.25 - float(brier)) * 12.0))
+        scores: list[float] = []
+        for item in active:
+            window = int(item["window"])
+            score = skill_by_window[window]
+            contribution = contributions.get(window)
+            if contribution and int(contribution.get("samples", 0)) >= MIN_CORRELATION_SAMPLES:
+                delta = float(contribution.get("leave_one_out_brier_delta") or 0.0)
+                score += max(-0.75, min(0.75, delta * 30.0))
+
+            values = corr_rows.get(window, [])
+            redundancy_penalty = 0.0
+            comparisons = 0
+            for other in active:
+                other_window = int(other["window"])
+                if other_window == window:
+                    continue
+                try:
+                    corr = values[WINDOWS.index(other_window)]
+                except (IndexError, ValueError, TypeError):
+                    corr = None
+                if corr is None:
+                    continue
+                stronger_gap = max(0.0, skill_by_window[other_window] - skill_by_window[window])
+                redundancy_penalty += max(0.0, float(corr)) * stronger_gap
+                comparisons += 1
+            if comparisons:
+                score -= min(0.6, (redundancy_penalty / comparisons) * 0.20)
+            scores.append(max(-3.0, min(3.0, score)))
         max_score = max(scores)
         raw = [math.exp(score - max_score) for score in scores]
         total = math.fsum(raw)
         if not math.isfinite(total) or total <= 0:
             raise ArithmeticError("Normalizacao dos pesos do ensemble falhou.")
         weights = [value / total for value in raw]
-        # Piso de 3% por modulo ativo; renormaliza em seguida.
-        weights = [max(0.03, value) for value in weights]
+        # Piso pequeno impede o colapso total de um módulo por amostra curta.
+        weights = [max(0.01, value) for value in weights]
         total = math.fsum(weights)
         return [value / total for value in weights]
 
@@ -682,6 +979,7 @@ class NeuralSession:
                 "active_windows": 0, "full_ensemble": False,
                 "weights": {},
             }
+        report = self.correlation_report()
         weights = self._ensemble_weights(active)
         for item, weight in zip(active, weights):
             item["ensemble_weight"] = weight
@@ -698,7 +996,14 @@ class NeuralSession:
             "active_windows": len(active),
             "full_ensemble": len(active) == len(WINDOWS),
             "weights": {str(item["window"]): weight for item, weight in zip(active, weights)},
+            "correlation_adjustment": bool(report.get("sample_count", 0) >= MIN_CORRELATION_SAMPLES),
         }
+
+    def correlation_report(self) -> dict[str, Any]:
+        if self._correlation_dirty:
+            self._correlation_cache = _matrix_report(list(self.ensemble_rolling)[-ROLLING_SIZE:])
+            self._correlation_dirty = False
+        return self._correlation_cache
 
     def _record_previous_outcome(self, digit: int) -> dict[str, Any] | None:
         target = 1 if digit % 2 == 0 else 0
@@ -725,7 +1030,15 @@ class NeuralSession:
                 raise ArithmeticError("Feedback do ensemble invalido.")
             self.ensemble_n += 1
             self.ensemble_correct += hit
-            self.ensemble_rolling.append({"hit": float(hit), "brier": float(brier)})
+            self.ensemble_rolling.append({
+                "hit": float(hit),
+                "brier": float(brier),
+                "p_even": p_even,
+                "modules": list(self.ensemble_pending.get("modules", [])),
+                "actual_parity": "EVEN" if target == 1 else "ODD",
+                "actual_digit": int(digit),
+            })
+            self._correlation_dirty = True
             resolved_forecast = {
                 **self.ensemble_pending,
                 "actual_digit": int(digit),
@@ -767,8 +1080,10 @@ class NeuralSession:
                     {
                         "window": int(item["window"]),
                         "p_even": float(item["p_even"]),
-                        "p_odd": float(item["p_odd"]),
+                            "p_odd": float(item["p_odd"]),
                         "ensemble_weight": float(item.get("ensemble_weight", 0.0)),
+                        "specialization": str(item.get("specialization", WINDOW_PROFILES[int(item["window"])]["name"])),
+                        "feature_scales": list(item.get("feature_scales", WINDOW_PROFILES[int(item["window"])]["scales"])),
                     }
                     for item in modules if item["ready"]
                 ]
@@ -791,6 +1106,7 @@ class NeuralSession:
                     "forecast_id": forecast_id,
                     "seq": int(seq),
                     "p_even": float(ensemble["p_even"]),
+                    "modules": module_snapshot,
                 }
             else:
                 self.ensemble_pending = None
@@ -840,6 +1156,10 @@ class NeuralSession:
                 "wilson_lower_95": wilson_lower,
                 "modules": modules,
                 "ensemble": ensemble,
+                "correlation": self.correlation_report(),
+                "architecture_version": ARCHITECTURE_VERSION,
+                "architecture_migrated": self.architecture_migrated,
+                "legacy_ensemble_metrics": self.legacy_ensemble_metrics,
                 "math_guard": {
                     "ok": math_ok,
                     "finite_values": True,
@@ -915,6 +1235,10 @@ class NeuralSession:
             "require_brier_improvement": self.require_brier_improvement,
             "brier_policy_initialized": self.brier_policy_initialized,
             "resync_count": self.resync_count,
+            "architecture_version": ARCHITECTURE_VERSION,
+            "legacy_model_metrics": self.legacy_model_metrics,
+            "legacy_ensemble_metrics": self.legacy_ensemble_metrics,
+            "architecture_migrated": self.architecture_migrated,
             "last_response": self.last_response,
             "updated_at": self.updated_at,
         }
@@ -926,28 +1250,110 @@ class NeuralSession:
         if not isinstance(history, list) or any(not isinstance(x, int) or isinstance(x, bool) or not 0 <= x <= 9 for x in history):
             raise ArithmeticError("Historico persistido invalido.")
         session.history.extend(history[-MAX_TICKS_PER_SEED:])
+
+        saved_models = data.get("models", {})
+        compatible = int(data.get("architecture_version", 0)) == ARCHITECTURE_VERSION
         for window in WINDOWS:
-            saved = data.get("models", {}).get(str(window))
-            if not isinstance(saved, dict):
-                raise ArithmeticError("Modelo persistido incompleto.")
-            session.models[window].load_dict(saved)
+            saved = saved_models.get(str(window)) if isinstance(saved_models, dict) else None
+            matrix = saved.get("w1") if isinstance(saved, dict) else None
+            if (
+                not isinstance(saved, dict)
+                or int(saved.get("feature_count", 0)) != FEATURE_COUNT
+                or int(saved.get("architecture_version", 0)) != ARCHITECTURE_VERSION
+                or not isinstance(matrix, list)
+                or len(matrix) != HIDDEN_UNITS
+                or any(not isinstance(row, list) or len(row) != FEATURE_COUNT for row in matrix)
+            ):
+                compatible = False
+                break
+
+        if compatible:
+            for window in WINDOWS:
+                session.models[window].load_dict(saved_models[str(window)])
+            session.legacy_model_metrics = data.get("legacy_model_metrics", {}) if isinstance(data.get("legacy_model_metrics", {}), dict) else {}
+            session.legacy_ensemble_metrics = data.get("legacy_ensemble_metrics", {}) if isinstance(data.get("legacy_ensemble_metrics", {}), dict) else {}
+            session.architecture_migrated = False
+        else:
+            # Migra o modelo antigo 14-8-1 para a arquitetura especializada 19-8-1.
+            # O resumo anterior é preservado, mas não é misturado com métricas da nova
+            # representação de características nem usado para treinar os novos pesos.
+            legacy: dict[str, Any] = {}
+            for window in WINDOWS:
+                saved = saved_models.get(str(window), {}) if isinstance(saved_models, dict) else {}
+                if not isinstance(saved, dict):
+                    saved = {}
+                rolling = saved.get("rolling", []) if isinstance(saved.get("rolling", []), list) else []
+                valid_rows = [
+                    row for row in rolling
+                    if isinstance(row, dict)
+                    and _is_finite_number(row.get("hit"))
+                    and _is_finite_number(row.get("brier"))
+                ]
+                old_n = max(0, int(saved.get("n", 0) or 0))
+                legacy[str(window)] = {
+                    "samples": old_n,
+                    "lifetime_accuracy": (
+                        max(0, int(saved.get("correct", 0) or 0)) / old_n if old_n else None
+                    ),
+                    "recent_accuracy": _mean([float(row["hit"]) for row in valid_rows]) if valid_rows else None,
+                    "recent_brier": _mean([float(row["brier"]) for row in valid_rows]) if valid_rows else None,
+                    "recent_n": len(valid_rows),
+                }
+            stored_legacy_models = data.get("legacy_model_metrics")
+            session.legacy_model_metrics = (
+                stored_legacy_models if isinstance(stored_legacy_models, dict) and stored_legacy_models
+                else legacy
+            )
+            previous_n = max(0, int(data.get("ensemble_n", 0) or 0))
+            previous_correct = max(0, int(data.get("ensemble_correct", 0) or 0))
+            previous_rolling = data.get("ensemble_rolling", []) if isinstance(data.get("ensemble_rolling", []), list) else []
+            valid_ensemble_rows = [
+                row for row in previous_rolling
+                if isinstance(row, dict)
+                and _is_finite_number(row.get("hit"))
+                and _is_finite_number(row.get("brier"))
+            ]
+            stored_legacy_ensemble = data.get("legacy_ensemble_metrics")
+            session.legacy_ensemble_metrics = (
+                stored_legacy_ensemble
+                if isinstance(stored_legacy_ensemble, dict) and stored_legacy_ensemble
+                else {
+                    "samples": previous_n,
+                    "lifetime_accuracy": previous_correct / previous_n if previous_n else None,
+                    "recent_accuracy": _mean([float(row["hit"]) for row in valid_ensemble_rows]) if valid_ensemble_rows else None,
+                    "recent_brier": _mean([float(row["brier"]) for row in valid_ensemble_rows]) if valid_ensemble_rows else None,
+                    "recent_n": len(valid_ensemble_rows),
+                }
+            )
+            session.architecture_migrated = True
+
         session.last_seq = max(0, int(data.get("last_seq", 0)))
-        session.ensemble_n = max(0, int(data.get("ensemble_n", 0)))
-        session.ensemble_correct = max(0, int(data.get("ensemble_correct", 0)))
+        session.ensemble_n = max(0, int(data.get("ensemble_n", 0))) if compatible else 0
+        session.ensemble_correct = max(0, int(data.get("ensemble_correct", 0))) if compatible else 0
         session.ensemble_rolling = deque(maxlen=ROLLING_SIZE)
-        for row in data.get("ensemble_rolling", [])[-ROLLING_SIZE:]:
+        rolling_source = data.get("ensemble_rolling", []) if compatible else []
+        for row in rolling_source[-ROLLING_SIZE:]:
             hit = float(row["hit"])
             brier = float(row["brier"])
             if hit not in (0.0, 1.0) or not math.isfinite(brier) or not 0 <= brier <= 1:
                 raise ArithmeticError("Metricas do ensemble persistidas invalidas.")
-            session.ensemble_rolling.append({"hit": hit, "brier": brier})
-        session.ensemble_pending = data.get("ensemble_pending")
+            restored: dict[str, Any] = {"hit": hit, "brier": brier}
+            if row.get("p_even") is not None and _is_finite_number(row.get("p_even")):
+                restored["p_even"] = float(row["p_even"])
+            if isinstance(row.get("modules"), list):
+                restored["modules"] = row["modules"]
+            if row.get("actual_parity") in ("EVEN", "ODD"):
+                restored["actual_parity"] = row["actual_parity"]
+            session.ensemble_rolling.append(restored)
+
+        # Não pontuar uma previsão pendente da arquitetura antiga com um novo tick.
+        session.ensemble_pending = None if not compatible else data.get("ensemble_pending")
         session.tick_gaps = max(0, int(data.get("tick_gaps", 0)))
         session.math_errors = max(0, int(data.get("math_errors", 0)))
         session.require_brier_improvement = bool(data.get("require_brier_improvement", True))
         session.brier_policy_initialized = bool(data.get("brier_policy_initialized", False))
         session.resync_count = max(0, int(data.get("resync_count", 0)))
-        session.last_response = data.get("last_response")
+        session.last_response = None if not compatible else data.get("last_response")
         session.updated_at = float(data.get("updated_at", time.time()))
         return session
 
@@ -1034,9 +1440,15 @@ class NeuralRegistry:
                         actual_parity TEXT,
                         hit INTEGER,
                         brier REAL,
-                        resolved_at REAL
+                        resolved_at REAL,
+                        architecture_version INTEGER NOT NULL DEFAULT 2
                     )
                 """)
+                columns = {row[1] for row in connection.execute("PRAGMA table_info(forecasts)").fetchall()}
+                if "architecture_version" not in columns:
+                    connection.execute(
+                        "ALTER TABLE forecasts ADD COLUMN architecture_version INTEGER NOT NULL DEFAULT 2"
+                    )
                 connection.execute(
                     "CREATE INDEX IF NOT EXISTS idx_forecasts_client_symbol_time "
                     "ON forecasts(client_id, symbol, created_at DESC)"
@@ -1092,16 +1504,27 @@ class NeuralRegistry:
                 try:
                     session = NeuralSession.from_state_dict(item)
                     self.sessions[(session.client_id, session.symbol)] = session
+                    if session.architecture_migrated:
+                        pending = item.get("ensemble_pending") if isinstance(item, dict) else None
+                        pending_id = pending.get("forecast_id") if isinstance(pending, dict) else None
+                        if pending_id:
+                            self._write_prediction_events(
+                                session.client_id, session.symbol, None, None, str(pending_id)
+                            )
+                        session.last_seq = 0
+                        session.ensemble_pending = None
                 except Exception:
                     continue
         if loaded_path:
             self.state_path = loaded_path
             self.model_state_saved = True
+        if any(session.architecture_migrated for session in self.sessions.values()):
+            self._save()
         if len(self.sessions) > MAX_CLIENTS * len(SYMBOLS):
             self.sessions = dict(list(self.sessions.items())[-MAX_CLIENTS * len(SYMBOLS):])
 
     def _save(self) -> bool:
-        payload = {"version": 3, "sessions": [s.state_dict() for s in self.sessions.values()]}
+        payload = {"version": 4, "sessions": [s.state_dict() for s in self.sessions.values()]}
         candidates = [STATE_FILE, FALLBACK_STATE_FILE]
         last_error: Exception | None = None
         for candidate in candidates:
@@ -1154,14 +1577,15 @@ class NeuralRegistry:
             if created:
                 self.db.execute(
                     """INSERT OR IGNORE INTO forecasts
-                       (forecast_id, client_id, symbol, seq, created_at, p_even, p_odd, prediction, modules_json, status)
-                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING')""",
+                       (forecast_id, client_id, symbol, seq, created_at, p_even, p_odd, prediction, modules_json, status, architecture_version)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'PENDING', ?)""",
                     (
                         str(created["forecast_id"]), client_id, symbol,
                         int(created["seq"]), float(created["created_at"]),
                         float(created["p_even"]), float(created["p_odd"]),
                         str(created["prediction"]),
                         json.dumps(created.get("modules", []), separators=(",", ":"), allow_nan=False),
+                        ARCHITECTURE_VERSION,
                     ),
                 )
             self.db.commit()
@@ -1188,7 +1612,7 @@ class NeuralRegistry:
             ).fetchone()[0]
             rows = self.db.execute(
                 """SELECT forecast_id, seq, created_at, p_even, p_odd, prediction, modules_json,
-                          status, actual_digit, actual_parity, hit, brier, resolved_at
+                          status, actual_digit, actual_parity, hit, brier, resolved_at, architecture_version
                    FROM forecasts WHERE client_id=? AND symbol=?
                    ORDER BY created_at DESC LIMIT ?""",
                 (client_id, symbol, limit),
@@ -1205,11 +1629,41 @@ class NeuralRegistry:
                     "modules": modules, "status": row[7], "actual_digit": row[8],
                     "actual_parity": row[9], "hit": (None if row[10] is None else bool(row[10])),
                     "brier": row[11], "resolved_at": row[12],
+                    "architecture_version": row[13],
                 })
             return forecasts, int(total)
         except Exception as exc:
             self.prediction_db_error = str(exc)[:240]
             return [], 0
+
+    def correlation_report(self, client_id: str, symbol: str) -> dict[str, Any]:
+        """Correlacao de probabilidades, sinais, erros e co-erros da versao atual."""
+        if self.db is None:
+            return _matrix_report([])
+        try:
+            rows = self.db.execute(
+                """SELECT p_even, modules_json, actual_parity, status
+                   FROM forecasts
+                   WHERE client_id=? AND symbol=? AND status='EVALUATED' AND architecture_version=?
+                   ORDER BY resolved_at DESC LIMIT ?""",
+                (client_id, symbol, ARCHITECTURE_VERSION, ROLLING_SIZE),
+            ).fetchall()
+            parsed: list[dict[str, Any]] = []
+            for p_even, modules_json, actual_parity, row_status in rows:
+                try:
+                    modules = json.loads(modules_json) if modules_json else []
+                except Exception:
+                    modules = []
+                parsed.append({
+                    "p_even": float(p_even),
+                    "modules": modules,
+                    "actual_parity": actual_parity,
+                    "status": row_status,
+                })
+            return _matrix_report(parsed)
+        except Exception as exc:
+            self.prediction_db_error = str(exc)[:240]
+            return _matrix_report([])
 
     def get(self, client_id: str, symbol: str) -> NeuralSession:
         key = (client_id, symbol)
@@ -1231,41 +1685,110 @@ class NeuralRegistry:
                 self.ticks_since_save = 0
 
     def snapshot(self, client_id: str, symbol: str, forecast_limit: int = 25) -> dict[str, Any]:
+        """Retorna um estado completo mesmo antes do primeiro tick em tempo real."""
         with self.lock:
             session = self.get(client_id, symbol)
-            modules = []
+            history = list(session.history)
+            previous = session.last_response if isinstance(session.last_response, dict) else None
+            previous_weights = (
+                previous.get("ensemble", {}).get("weights", {})
+                if previous and isinstance(previous.get("ensemble"), dict)
+                else {}
+            )
+            modules: list[dict[str, Any]] = []
             for window in WINDOWS:
                 model = session.models[window]
                 metrics = model.recent_metrics()
+                ready = len(history) >= window
+                p_even: float | None = None
+                if ready:
+                    features = _feature_vector(history, window)
+                    raw_probability, _ = model.forward(features)
+                    shrink = min(1.0, model.n / float(MIN_EVALUATIONS))
+                    p_even = 0.5 + (raw_probability - 0.5) * shrink
                 modules.append({
                     "window": window,
-                    "history_ready": len(session.history) >= window,
+                    "ready": ready,
+                    "history_ready": ready,
+                    "p_even": p_even,
+                    "p_odd": (1.0 - p_even) if p_even is not None else None,
                     "samples": model.n,
-                    "accuracy": (model.correct / model.n) if model.n else None,
+                    "recent_n": metrics["recent_n"],
+                    "accuracy": metrics["accuracy"],
+                    "brier": metrics["brier"],
                     "recent_accuracy": metrics["accuracy"],
                     "recent_brier": metrics["brier"],
+                    "lifetime_accuracy": (model.correct / model.n) if model.n else None,
+                    "specialization": WINDOW_PROFILES[window]["name"],
+                    "feature_scales": list(WINDOW_PROFILES[window]["scales"]),
+                    "legacy_metrics": session.legacy_model_metrics.get(str(window)),
+                    "ensemble_weight": float(previous_weights.get(str(window), 0.0)),
                 })
+
             recent = list(session.ensemble_rolling)
+            recent_accuracy = _mean([x["hit"] for x in recent]) if recent else None
+            recent_brier = _mean([x["brier"] for x in recent]) if recent else None
             forecasts, forecast_total = self.recent_forecasts(client_id, symbol, forecast_limit)
+            correlation = self.correlation_report(client_id, symbol)
+            try:
+                model_parameters_valid = all(
+                    model._validate_parameters() is None for model in session.models.values()
+                )
+            except Exception:
+                model_parameters_valid = False
+            math_ok = bool(model_parameters_valid and session.tick_gaps == 0)
+            last_ensemble = previous.get("ensemble") if previous else None
+            if not isinstance(last_ensemble, dict):
+                last_ensemble = {
+                    "p_even": 0.5,
+                    "p_odd": 0.5,
+                    "confidence": 0.5,
+                    "active_windows": sum(1 for item in modules if item["ready"]),
+                    "full_ensemble": all(item["ready"] for item in modules),
+                    "weights": previous_weights,
+                }
+
             return {
                 "ok": True,
                 "symbol": symbol,
-                "history_size": len(session.history),
+                "history_size": len(history),
                 "last_seq": session.last_seq,
                 "forecast_count": session.ensemble_n,
                 "accuracy": session.ensemble_correct / session.ensemble_n if session.ensemble_n else None,
-                "recent_accuracy": _mean([x["hit"] for x in recent]) if recent else None,
-                "recent_brier": _mean([x["brier"] for x in recent]) if recent else None,
+                "recent_accuracy": recent_accuracy,
+                "recent_brier": recent_brier,
                 "recent_brier_n": len(recent),
                 "brier_reference": 0.25,
-                "brier_delta": (_mean([x["brier"] for x in recent]) - 0.25) if recent else None,
+                "brier_delta": (recent_brier - 0.25) if recent_brier is not None else None,
                 "require_brier_improvement": session.require_brier_improvement,
                 "brier_policy_initialized": session.brier_policy_initialized,
                 "tick_gaps": session.tick_gaps,
                 "math_errors": session.math_errors,
                 "resync_count": session.resync_count,
                 "modules": modules,
-                "last_prediction": session.last_response,
+                "ensemble": last_ensemble,
+                "correlation": correlation,
+                "architecture_version": ARCHITECTURE_VERSION,
+                "architecture_migrated": session.architecture_migrated,
+                "legacy_model_metrics": session.legacy_model_metrics,
+                "legacy_ensemble_metrics": session.legacy_ensemble_metrics,
+                "last_prediction": previous,
+                "ready_for_review": bool(session.ensemble_n >= MIN_EVALUATIONS and all(item["ready"] for item in modules) and math_ok),
+                "eligible_for_demo_trade": False,
+                "trade_block_reason": (
+                    previous.get("trade_block_reason") if previous else
+                    "Aguardando novos ticks para criar previsoes avaliaveis."
+                ),
+                "math_guard": {
+                    "ok": math_ok,
+                    "finite_values": True,
+                    "dimensions": True,
+                    "probability_range": True,
+                    "probabilities_sum_to_one": True,
+                    "gradient_clipping": True,
+                    "tick_gaps": session.tick_gaps,
+                    "errors": session.math_errors,
+                },
                 "forecast_history": forecasts,
                 "forecast_total": forecast_total,
                 "persistence": self.persistence_status(),
@@ -1319,8 +1842,11 @@ async def health() -> JSONResponse:
             "status": "ok",
             "app": "Deriv Even/Odd AI",
             "mode": "demo-only",
-            "neural_engine": "multi-window-online-mlp-v2-persistent",
+            "neural_engine": "multi-window-specialized-mlp-v3-correlation-aware",
             "windows": list(WINDOWS),
+            "architecture_version": ARCHITECTURE_VERSION,
+            "feature_count": FEATURE_COUNT,
+            "correlation_minimum_samples": MIN_CORRELATION_SAMPLES,
             "minimum_evaluations": MIN_EVALUATIONS,
             "prediction_storage": NEURAL.persistence_status(),
         },
@@ -1440,6 +1966,7 @@ async def neural_tick(payload: NeuralTickRequest) -> JSONResponse:
         # em SQLite com commit em cada evento, sem depender do proximo lote de 10 ticks.
         NEURAL.save_if_needed(force=True)
         persistence = NEURAL.persistence_status()
+        result["correlation"] = NEURAL.get(payload.client_id, payload.symbol).correlation_report()
         result["persistence"] = persistence
         if not result.get("duplicate") and not (
             persistence.get("prediction_history_saved") and persistence.get("model_state_saved")
