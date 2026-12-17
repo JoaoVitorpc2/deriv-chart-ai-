@@ -79,6 +79,19 @@
     .forecast-row:last-child{border-bottom:0}
     .forecast-row small{display:block;color:var(--muted);font-size:10px;margin-top:3px}
     .forecast-row .forecast-result{text-align:right;font-weight:800}
+    .corr-section{margin-top:13px}
+    .corr-scroll{overflow-x:auto;max-width:100%;border:1px solid var(--line);border-radius:10px;background:#091221}
+    .corr-table{border-collapse:collapse;min-width:520px;width:100%;font-size:10px;text-align:center}
+    .corr-table th,.corr-table td{padding:7px 6px;border-bottom:1px solid #233149;border-right:1px solid #233149;white-space:nowrap}
+    .corr-table th{color:#c4d3ea;background:#111d30;font-weight:800}
+    .corr-table tr:last-child td{border-bottom:0}
+    .corr-table td:first-child{font-weight:800;color:#c4d3ea;background:#111d30}
+    .corr-strong{color:#ff9a72}.corr-medium{color:#f6c85f}.corr-low{color:#67d8ac}.corr-neutral{color:var(--muted)}
+    .corr-legend{display:flex;gap:10px;flex-wrap:wrap;font-size:10px;color:var(--muted);margin-top:7px}
+    .corr-module-grid{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-top:10px}
+    .corr-module{background:#0b1423;border:1px solid var(--line);border-radius:10px;padding:9px;min-width:0}
+    .corr-module b{font-size:12px}.corr-module small{display:block;color:var(--muted);font-size:10px;margin-top:3px}
+    @media(max-width:390px){.corr-module-grid{grid-template-columns:1fr}}
     .hidden{display:none!important}
     @media(max-width:820px){.grid{grid-template-columns:1fr}.wrap{padding:14px 11px 30px}.kpis{grid-template-columns:repeat(2,1fr)}.signal{min-height:190px}}
     @media(max-width:390px){.formgrid{grid-template-columns:1fr}.status{font-size:10px;padding:7px 8px}.brand h1{font-size:17px}.card{padding:13px}.kpi .v{font-size:19px}}
@@ -143,7 +156,16 @@
           <div class="metric"><b>1000 ticks</b><small>Aguardando conexão neural</small></div>
         </div>
         <div id="neuralGuardian" class="notice warning">Neural Math Guardian: aguardando dados do servidor.</div>
-        <p class="hint">As seis redes são combinadas pelo desempenho fora da amostra. As janelas são sobrepostas, portanto não são tratadas como seis votos independentes.</p>
+        <p class="hint">Cada janela utiliza escalas e hiperparâmetros próprios. Os pesos do ensemble consideram desempenho recente, contribuição incremental e redundância observada.</p>
+      </section>
+
+      <section class="card">
+        <div class="topline"><h2>Correlação e diversidade</h2><span class="tag" id="correlationStatus">AGUARDANDO DADOS</span></div>
+        <div id="correlationSummary" class="notice warning">A matriz será preenchida após pelo menos 30 previsões completas da arquitetura atual.</div>
+        <div id="correlationDiagnostics">
+          <div class="muted">Aguardando previsões avaliadas das seis janelas.</div>
+        </div>
+        <p class="hint">Correlação positiva de probabilidade mede movimentos no mesmo sentido e possível redundância; valores negativos podem indicar previsões complementares. Concordância mede sinais iguais. Correlação de erros mede se erram juntos. Contribuição leave-one-out compara o ensemble completo com a retirada de cada rede. A matriz refere-se ao ativo atualmente selecionado; escolha R_10, R_25, R_50, R_75 ou R_100 para ver cada série separadamente. Esses indicadores não provam independência ou capacidade de prever o próximo dígito.</p>
       </section>
 
       <section class="card">
@@ -478,6 +500,82 @@
     }
   }
 
+  function correlationTone(value, percent=false){
+    if(value===null||value===undefined||!Number.isFinite(Number(value)))return 'corr-neutral';
+    const v=Math.abs(Number(value));
+    const threshold=percent?0.75:0.75;
+    if(v>=threshold)return 'corr-strong';
+    if(v>=0.40)return 'corr-medium';
+    return 'corr-low';
+  }
+  function renderCorrelationMatrix(title, matrix, format='signed'){
+    const windows=[10,25,50,75,100,1000];
+    if(!Array.isArray(matrix)||!matrix.length)return '';
+    const header=`<tr><th>${title}</th>${windows.map(w=>`<th>${w}</th>`).join('')}</tr>`;
+    const rows=windows.map((w,i)=>{
+      const row=matrix.find(x=>Number(x.window)===w)||matrix[i]||{};
+      const values=Array.isArray(row.values)?row.values:[];
+      const cells=windows.map((other,j)=>{
+        const value=values[j];
+        if(value===null||value===undefined||!Number.isFinite(Number(value)))return '<td class="corr-neutral">—</td>';
+        const number=Number(value);
+        const text=format==='percent'?(number*100).toFixed(1).replace('.',',')+'%':(number>=0?'+':'')+number.toFixed(2).replace('.',',');
+        return `<td class="${correlationTone(number,format==='percent')}">${text}</td>`;
+      }).join('');
+      return `<tr><td>${w}</td>${cells}</tr>`;
+    }).join('');
+    return `<div class="corr-section"><div class="hint" style="margin:0 0 6px">${title}</div><div class="corr-scroll"><table class="corr-table">${header}${rows}</table></div></div>`;
+  }
+  function renderCorrelationDiagnostics(report, architectureMigrated=false){
+    const container=$('correlationDiagnostics');
+    if(!container)return;
+    if(!report||typeof report!=='object'){
+      $('correlationStatus').textContent='AGUARDANDO DADOS';
+      $('correlationSummary').textContent='A matriz será preenchida após pelo menos 30 previsões completas da arquitetura atual.';
+      $('correlationSummary').className='notice warning';
+      container.innerHTML='<div class="muted">Aguardando previsões avaliadas das seis janelas.</div>';
+      return;
+    }
+    const samples=Number(report.sample_count||0);
+    const min=Number(report.minimum_samples||30);
+    const avg=report.average_positive_probability_correlation;
+    const avgText=avg===null||avg===undefined?'—':Number(avg).toFixed(3).replace('.',',');
+    const negAvg=report.average_negative_probability_correlation;
+    const negAvgText=negAvg===null||negAvg===undefined?'—':Number(negAvg).toFixed(3).replace('.',',');
+    const absAvg=report.average_absolute_probability_correlation;
+    const absAvgText=absAvg===null||absAvg===undefined?'—':Number(absAvg).toFixed(3).replace('.',',');
+    const ready=report.ready===true;
+    const statusMap={high_redundancy:'REDUNDÂNCIA ALTA',moderate_redundancy:'REDUNDÂNCIA MODERADA',lower_redundancy:'POUCA REDUNDÂNCIA POSITIVA',low_probability_variation:'POUCA VARIAÇÃO',insufficient_samples:'AMOSTRA INSUFICIENTE'};
+    $('correlationStatus').textContent=ready?(statusMap[report.status]||'DIAGNÓSTICO'):`AMOSTRA PROVISÓRIA ${samples}/${min}`;
+    const migrationNote=architectureMigrated?' A arquitetura especializada foi instalada; os pesos antigos foram arquivados e as novas redes estão aprendendo com os novos recursos.':'';
+    $('correlationSummary').textContent=`${report.interpretation||'Diagnóstico de correlação.'} Amostras completas: ${samples}/${min}. Correlação positiva média (redundância): ${avgText}; magnitude negativa média (complementaridade): ${negAvgText}; associação linear média absoluta: ${absAvgText}.${migrationNote}`;
+    $('correlationSummary').className='notice '+(ready?(report.status==='high_redundancy'?'warning':''):'warning');
+    if(samples<3){
+      container.innerHTML=`<div class="muted">A matriz de Pearson precisa de pelo menos 3 previsões completas; há ${samples} registradas.</div>`;
+      return;
+    }
+    const matrices=[
+      renderCorrelationMatrix('Correlação das probabilidades (Pearson)',report.probability_correlation,'signed'),
+      renderCorrelationMatrix('Concordância dos sinais',report.signal_agreement,'percent'),
+      renderCorrelationMatrix('Correlação dos erros (Pearson)',report.error_correlation,'signed'),
+      renderCorrelationMatrix('Taxa de erros simultâneos',report.co_error_rate,'percent')
+    ].join('');
+    const modules=Array.isArray(report.modules)?report.modules:[];
+    const cards=modules.map(m=>{
+      const corr=m.average_positive_probability_correlation===null||m.average_positive_probability_correlation===undefined?'—':Number(m.average_positive_probability_correlation).toFixed(3).replace('.',',');
+      const negCorr=m.average_negative_probability_correlation===null||m.average_negative_probability_correlation===undefined?'—':Number(m.average_negative_probability_correlation).toFixed(3).replace('.',',');
+      const absCorr=m.average_abs_probability_correlation===null||m.average_abs_probability_correlation===undefined?'—':Number(m.average_abs_probability_correlation).toFixed(3).replace('.',',');
+      const delta=Number(m.leave_one_out_brier_delta||0);
+      const deltaText=(delta>=0?'+':'')+delta.toFixed(5).replace('.',',');
+      const contribution=m.contribution==='helps'?'Ajuda o ensemble':m.contribution==='hurts'?'Piora o ensemble':'Contribuição neutra';
+      const tone=m.contribution==='helps'?'win':m.contribution==='hurts'?'loss':'muted';
+      const accuracy=m.accuracy===null||m.accuracy===undefined?'—':(Number(m.accuracy)*100).toFixed(1).replace('.',',')+'%';
+      const brier=m.brier===null||m.brier===undefined?'—':Number(m.brier).toFixed(5).replace('.',',');
+      return `<div class="corr-module"><b>${m.window} ticks</b><small>Acerto individual: ${accuracy} · Brier: ${brier}</small><small>Redundância positiva: ${corr} · associação negativa: ${negCorr} · absoluta: ${absCorr}</small><small>Δ Brier sem a rede: ${deltaText}</small><small class="${tone}">${contribution}</small></div>`;
+    }).join('');
+    const provisionalNote=ready?'':`<div class="notice warning">Matriz provisória: ${samples}/${min} observações completas. Use a leitura com cautela; o diagnóstico só será classificado após ${min} previsões pareadas.</div>`;
+    container.innerHTML=provisionalNote+matrices+`<div class="corr-section"><div class="hint" style="margin:0 0 6px">Contribuição individual (leave-one-out)</div><div class="corr-module-grid">${cards||'<div class="muted">Sem métricas individuais.</div>'}</div></div><div class="corr-legend"><span class="corr-low">● Baixa associação</span><span class="corr-medium">● Associação moderada</span><span class="corr-strong">● Associação elevada</span></div>`;
+  }
   function renderNeuralModules(result){
     const container=$('neuralWindows');
     if(!container)return;
@@ -485,14 +583,24 @@
       container.innerHTML=[10,25,50,75,100,1000].map(w=>`<div class="metric"><b>${w} ticks</b><small>Aguardando dados</small></div>`).join('');
       $('neuralGuardian').textContent='Neural Math Guardian: aguardando resposta do servidor.';
       $('neuralGuardian').className='notice warning';
+      renderCorrelationDiagnostics(null);
       return;
     }
     container.innerHTML=result.modules.map(m=>{
-      const accuracy=m.accuracy===null||m.accuracy===undefined?'—':(Number(m.accuracy)*100).toFixed(1).replace('.',',')+'%';
-      const brier=m.brier===null||m.brier===undefined?'—':Number(m.brier).toFixed(5);
-      const prob=m.ready?(Number(m.p_even)*100).toFixed(1).replace('.',',')+'% PAR':'Contexto incompleto';
+      const recentValue=m.recent_accuracy??m.accuracy;
+      const brierValue=m.recent_brier??m.brier;
+      const lifetimeValue=m.lifetime_accuracy;
+      const recentAccuracy=recentValue===null||recentValue===undefined?'—':(Number(recentValue)*100).toFixed(1).replace('.',',')+'%';
+      const lifetimeAccuracy=lifetimeValue===null||lifetimeValue===undefined?'—':(Number(lifetimeValue)*100).toFixed(1).replace('.',',')+'%';
+      const brier=brierValue===null||brierValue===undefined?'—':Number(brierValue).toFixed(5).replace('.',',');
+      const hasProbability=m.ready===true&&Number.isFinite(Number(m.p_even));
+      const prob=hasProbability?(Number(m.p_even)*100).toFixed(1).replace('.',',')+'% PAR':(m.history_ready?'Aguardando próximo tick':'Contexto incompleto');
+      const samples=Number(m.samples||0), recentN=Number(m.recent_n??Math.min(samples,250));
       const weight=m.ensemble_weight===undefined?0:Number(m.ensemble_weight);
-      return `<div class="metric"><b>${m.window} ticks</b><small>${prob} · ${m.samples||0} previsões</small><small>Acerto: ${accuracy} · Brier: ${brier}</small><small>Peso: ${(weight*100).toFixed(1).replace('.',',')}%</small></div>`;
+      const scales=Array.isArray(m.feature_scales)?m.feature_scales.join('/'):'';
+      const specialization=m.specialization?escapeHtml(m.specialization):'perfil especializado';
+      const legacy=m.legacy_metrics?`<small>Versão anterior arquivada: ${m.legacy_metrics.samples||0} amostras · acerto ${m.legacy_metrics.recent_accuracy===null||m.legacy_metrics.recent_accuracy===undefined?'—':(Number(m.legacy_metrics.recent_accuracy)*100).toFixed(1).replace('.',',')+'%'}</small>`:'';
+      return `<div class="metric"><b>${m.window} ticks</b><small>${prob} · ${samples} avaliações novas</small><small>${specialization} · escalas ${scales}</small><small>Acerto recente (${recentN}): ${recentAccuracy}</small><small>Acerto acumulado: ${lifetimeAccuracy} · Brier: ${brier}</small><small>Peso no ensemble: ${(weight*100).toFixed(1).replace('.',',')}%</small>${legacy}</div>`;
     }).join('');
     const guard=result.math_guard||{};
     const ok=guard.ok===true&&Number(guard.tick_gaps||0)===0;
@@ -500,6 +608,7 @@
       ?`Neural Math Guardian: OK · valores finitos · dimensões válidas · probabilidades normalizadas · lacunas: ${guard.tick_gaps||0}`
       :`Neural Math Guardian: BLOQUEIO · lacunas: ${guard.tick_gaps||0} · erros: ${guard.errors||0}`;
     $('neuralGuardian').className='notice '+(ok?'':'warning');
+    renderCorrelationDiagnostics(result.correlation, result.architecture_migrated===true);
   }
 
   function renderNeuralStats(result){
